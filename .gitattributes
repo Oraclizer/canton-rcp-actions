@@ -1,0 +1,7 @@
+* text=auto eol=lf
+*.dar binary
+*.png binary
+
+# GitHub does not know Daml. Its syntax is close to Haskell, so this line gives
+# Daml files syntax highlighting and counts them in the language statistics.
+*.daml linguist-language=Haskell

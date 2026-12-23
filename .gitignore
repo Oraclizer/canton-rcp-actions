@@ -1,0 +1,14 @@
+/dist/
+.daml/
+*.dar
+/daml/.dars/
+.env
+.env.*
+*.pem
+*.key
+*.jks
+*.p12
+*.log
+*.tmp
+.idea/
+.vscode/
