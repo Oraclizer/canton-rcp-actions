@@ -1,0 +1,73 @@
+-- Copyright (c) 2026 Oraclizer Labs, Inc.
+-- SPDX-License-Identifier: Apache-2.0
+
+-- | The registry's record of used ids, which makes the ledger reject an id
+-- that is used twice (section 5, `IdUniqueness_Enforced`).
+--
+-- A contract cannot prove that an id is missing from a list unless it carries
+-- the whole list. The registry therefore records the gaps between used ids:
+-- each contract states that no id with a digest inside its gap has been used.
+-- Using an id takes the contract whose gap contains the id's digest and
+-- replaces it by the gaps on either side. No gap contains the digest of a used
+-- id, so a second use of the id fails whichever contract is supplied for it.
+--
+-- Each contract has a constant size, and two commands conflict only if their
+-- ids fall into the same gap. Digests keep the gaps even. They do not keep an
+-- id secret: whoever is shown a gap can hash an id that it guesses and compare
+-- the result with the bounds of the gap.
+module RcpActions.Registry.UnusedIds where
+
+import DA.Text (explode, sha256)
+
+
+-- | What an id names. Each kind has gaps of its own.
+data IdKind
+  = IdKind_Command
+    -- ^ A command, named by its `commandId`.
+  | IdKind_Case
+    -- ^ A case, named by its `caseId`.
+  | IdKind_Guard
+    -- ^ A guard, named by what it guards.
+  deriving (Eq, Show, Serializable)
+
+-- | The registry has used no id of a kind whose digest lies strictly between
+-- two bounds.
+--
+-- The registry starts each kind with the contracts of 'firstGaps' and never
+-- creates another by itself.
+template UnusedIds
+  with
+    admin : Party
+    kind : IdKind
+    above : Text
+      -- ^ The digest of a used id or a bound of 'firstGaps'. The empty text is
+      -- below every digest.
+    below : Optional Text
+      -- ^ The digest of a used id or a bound of 'firstGaps', or `None` if there
+      -- is no upper bound.
+  where
+    signatory admin
+
+-- | The records with which a registry starts a kind of id: one gap for each
+-- first digit of a digest. With a single gap, any two commands in a new
+-- registry would conflict, whatever their accounts. No digest is itself a
+-- bound, because digests have 64 digits, so the gaps cover every id once.
+firstGaps : Party -> IdKind -> [UnusedIds]
+firstGaps admin kind =
+    [UnusedIds with admin; kind; above; below | (above, below) <- zip ("" :: digits) (map Some digits ++ [None])]
+  where
+    digits = explode "123456789abcdef"
+
+-- | Use an id, which fails if it was used before.
+useId : Party -> IdKind -> Text -> ContractId UnusedIds -> Update ()
+useId admin kind id unusedIdsCid = do
+  unusedIds <- fetch unusedIdsCid
+  assertMsg "the record of unused ids is not one of this registry for this kind of id"
+    (unusedIds.admin == admin && unusedIds.kind == kind)
+  let digest = sha256 id
+  assertMsg ("the id was used before, or the record supplied does not cover it: " <> id)
+    (unusedIds.above < digest && optional True (digest <) unusedIds.below)
+  archive unusedIdsCid
+  create unusedIds with below = Some digest
+  create unusedIds with above = digest
+  pure ()

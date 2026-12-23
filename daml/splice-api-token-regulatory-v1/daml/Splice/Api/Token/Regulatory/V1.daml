@@ -1,0 +1,325 @@
+-- Copyright (c) 2026 Oraclizer Labs, Inc.
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A draft Canton Improvement Proposal proposes this package. It is not part of
+-- Splice, and neither its name nor its contents are final. Do not upload it to
+-- a participant node that stays in use.
+
+-- | Interfaces and types for regulatory enforcement actions on token
+-- standard assets. Section numbers refer to the CIP that defines this
+-- package.
+module Splice.Api.Token.Regulatory.V1 where
+
+import Splice.Api.Token.MetadataV1 (Metadata, ExtraArgs)
+import Splice.Api.Token.HoldingV2 (Account, Holding, InstrumentId)
+
+-- | The six actions (section 2).
+data RegulatoryAction
+  = RA_Freeze
+  | RA_Seize
+  | RA_Confiscate
+  | RA_Liquidate
+  | RA_Restrict
+  | RA_Recover
+  deriving (Eq, Ord, Show, Serializable)
+
+-- | The reversals of FREEZE, SEIZE, and RESTRICT (section 2).
+data RegulatoryReversal
+  = RR_Unfreeze
+  | RR_Release
+  | RR_Unrestrict
+  deriving (Eq, Ord, Show, Serializable)
+
+-- | What a command applies to (section 4).
+data Scope
+  = Scope_Account Account
+    -- ^ The holdings of the instrument in one account.
+  | Scope_Instrument
+    -- ^ Every holding of the instrument. FREEZE and RESTRICT only.
+  deriving (Eq, Show, Serializable)
+
+-- | What RESTRICT bars.
+data Restriction = Restriction with
+    send : Bool
+    receive : Bool
+  deriving (Eq, Show, Serializable)
+
+-- | The body whose order a command executes (section 5).
+data Authority = Authority with
+    party : Optional Party
+      -- ^ The authority's party, when it acts on the ledger.
+      -- If set, it MUST be among the actors.
+    id : Text
+      -- ^ Identifier of the authority, such as a DNS name it uses
+      -- or a code the registry documents.
+    reference : Text
+      -- ^ The order, decision, or designation executed.
+  deriving (Eq, Show, Serializable)
+
+-- | A request to apply one action. Section 4 gives the rule for each field.
+data ActionCommand = ActionCommand with
+    commandId : Text
+    action : RegulatoryAction
+    instrumentId : InstrumentId
+    scope : Scope
+    amount : Optional Decimal
+    custodian : Optional Party
+    destination : Optional Account
+    restriction : Optional Restriction
+    caseId : Text
+    continues : Optional (ContractId RegulatoryEffect)
+    overrides : [ContractId RegulatoryEffect]
+    authority : Authority
+    provenance : Optional Text
+    observers : [Party]
+    executeBefore : Optional Time
+    meta : Metadata
+  deriving (Eq, Show, Serializable)
+
+-- | A request to end an effect by its paired reversal (section 4).
+data ReversalCommand = ReversalCommand with
+    commandId : Text
+    reversal : RegulatoryReversal
+    effectCid : ContractId RegulatoryEffect
+      -- ^ The effect to end.
+    authority : Authority
+    provenance : Optional Text
+    observers : [Party]
+    executeBefore : Optional Time
+    meta : Metadata
+  deriving (Eq, Show, Serializable)
+
+-- | An action command or a reversal command.
+data RegulatoryCommand
+  = RC_Action ActionCommand
+  | RC_Reversal ReversalCommand
+  deriving (Eq, Show, Serializable)
+
+-- | The result of the factory choices.
+data RegulatoryActionResult = RegulatoryActionResult with
+    output : RegulatoryActionResult_Output
+    meta : Metadata
+      -- ^ Additional metadata, used for extensibility.
+  deriving (Eq, Show, Serializable)
+
+-- | Whether the command was applied or awaits the registry.
+data RegulatoryActionResult_Output
+  = RegulatoryActionResult_Applied with
+      receipt : RegulatoryReceipt
+        -- ^ The receipt recorded for the command (section 8).
+      effectCid : Optional (ContractId RegulatoryEffect)
+        -- ^ The effect the command created or recreated, if any.
+  | RegulatoryActionResult_Pending with
+      instructionCid : ContractId RegulatoryInstruction
+        -- ^ The command awaits the registry (section 5).
+  deriving (Eq, Show, Serializable)
+
+-- | How the registry upholds the uniqueness of command ids and of the
+-- case ids of new cases (section 5).
+data IdUniqueness
+  = IdUniqueness_Enforced
+    -- ^ A command that reuses an id fails on the ledger.
+  | IdUniqueness_Policy
+    -- ^ The check is an off-ledger undertaking of the registry.
+  deriving (Eq, Show, Serializable)
+
+-- | View of a `RegulatoryActionFactory`.
+data RegulatoryActionFactoryView = RegulatoryActionFactoryView with
+    admin : Party
+      -- ^ The registry.
+    supportedActions : [RegulatoryAction]
+      -- ^ The actions the registry conforms for (section 11).
+    idUniqueness : IdUniqueness
+    meta : Metadata
+  deriving (Eq, Show, Serializable)
+
+-- | The entry point for applying actions and reversals (section 5), on a
+-- contract the registry signs.
+interface RegulatoryActionFactory where
+  viewtype RegulatoryActionFactoryView
+
+  regulatoryActionFactory_applyImpl :
+    ContractId RegulatoryActionFactory -> RegulatoryActionFactory_Apply
+      -> Update RegulatoryActionResult
+  regulatoryActionFactory_reverseImpl :
+    ContractId RegulatoryActionFactory -> RegulatoryActionFactory_Reverse
+      -> Update RegulatoryActionResult
+  regulatoryActionFactory_publicFetchImpl :
+    ContractId RegulatoryActionFactory -> RegulatoryActionFactory_PublicFetch
+      -> Update RegulatoryActionFactoryView
+
+  nonconsuming choice RegulatoryActionFactory_Apply : RegulatoryActionResult
+    -- ^ Apply one action.
+    with
+      actors : [Party]
+      command : ActionCommand
+      inputHoldingCids : [ContractId Holding]
+        -- ^ The holdings the command acts on. MAY be empty when the
+        -- command moves or restrains no holding, for a FREEZE with
+        -- `amount = None`, or when the result is a pending instruction.
+      extraArgs : ExtraArgs
+    controller actors
+    do regulatoryActionFactory_applyImpl this self arg
+
+  nonconsuming choice RegulatoryActionFactory_Reverse : RegulatoryActionResult
+    -- ^ End an effect by its paired reversal.
+    with
+      actors : [Party]
+      command : ReversalCommand
+      inputHoldingCids : [ContractId Holding]
+        -- ^ The holdings that carry the effect's mark (section 7).
+      extraArgs : ExtraArgs
+    controller actors
+    do regulatoryActionFactory_reverseImpl this self arg
+
+  nonconsuming choice RegulatoryActionFactory_PublicFetch : RegulatoryActionFactoryView
+    -- ^ Read the factory, including the actions it supports.
+    with
+      actors : [Party]
+    controller actors
+    do regulatoryActionFactory_publicFetchImpl this self arg
+
+-- | View of a `RegulatoryInstruction`.
+data RegulatoryInstructionView = RegulatoryInstructionView with
+    admin : Party
+      -- ^ The registry.
+    command : RegulatoryCommand
+      -- ^ The command that awaits the registry.
+    actors : [Party]
+      -- ^ The actors that submitted it.
+    requestedAt : Time
+    meta : Metadata
+  deriving (Eq, Show, Serializable)
+
+-- | A command awaiting the registry (section 5).
+interface RegulatoryInstruction where
+  viewtype RegulatoryInstructionView
+
+  nonconsuming choice RegulatoryInstruction_PublicFetch : RegulatoryInstructionView
+    -- ^ Read the instruction. Any party may call it on a disclosed contract.
+    with
+      actors : [Party]
+    controller actors
+    do pure (view this)
+
+-- | View of a `RegulatoryEffect` (section 7).
+data RegulatoryEffectView = RegulatoryEffectView with
+    admin : Party
+      -- ^ The registry.
+    commandId : Text
+      -- ^ The command that created the effect.
+    action : RegulatoryAction
+      -- ^ RA_Freeze, RA_Restrict, or RA_Seize.
+    instrumentId : InstrumentId
+    scope : Scope
+    amount : Optional Decimal
+      -- ^ For an account-scope FREEZE with an amount, what it is to
+      -- restrain; for SEIZE, what it moved into custody. Commands of
+      -- other cases do not change it (section 6).
+    restrained : Optional Decimal
+      -- ^ `Some` exactly when `amount` is `Some`: for a FREEZE, the
+      -- part of `amount` it restrained when this contract was created,
+      -- which can trail later operations (section 7); for SEIZE, the
+      -- total of its custody holdings.
+    custody : Optional Account
+      -- ^ For SEIZE, the custody account.
+    restriction : Optional Restriction
+      -- ^ For RESTRICT, what it bars.
+    caseId : Text
+    authority : Authority
+    since : Time
+      -- ^ When the effect took force.
+    meta : Metadata
+  deriving (Eq, Show, Serializable)
+
+-- | What `RegulatoryEffect_PublicFetch` returns, computed by the ledger
+-- from the contract.
+data RegulatoryEffect_PublicFetchResult = RegulatoryEffect_PublicFetchResult with
+    effectView : RegulatoryEffectView
+    signatories : [Party]
+  deriving (Eq, Show, Serializable)
+
+-- | A restraint in force (section 7).
+interface RegulatoryEffect where
+  viewtype RegulatoryEffectView
+
+  nonconsuming choice RegulatoryEffect_PublicFetch : RegulatoryEffect_PublicFetchResult
+    -- ^ Read the effect. Any party may call it on a disclosed contract.
+    with
+      actors : [Party]
+    controller actors
+    do pure RegulatoryEffect_PublicFetchResult with
+         effectView = view this
+         signatories = signatory this
+
+-- | The kind of an applied command.
+data RegulatoryCommandKind
+  = RCK_Action RegulatoryAction
+  | RCK_Reversal RegulatoryReversal
+  deriving (Eq, Show, Serializable)
+
+-- | The typed record of one applied command (section 8).
+data RegulatoryReceipt = RegulatoryReceipt with
+    admin : Party
+      -- ^ The registry that applied the command.
+    commandId : Text
+    kind : RegulatoryCommandKind
+    parentCommandId : Optional Text
+      -- ^ For a reversal or a continuing command, the command that
+      -- created the effect it ends.
+    overridden : [Text]
+      -- ^ The commandIds of the effects of other cases it overrode.
+    instrumentId : InstrumentId
+    scope : Scope
+    amount : Optional Decimal
+      -- ^ The `amount` the command stated.
+    restrained : Optional Decimal
+      -- ^ For a FREEZE with an amount, what the effect restrained when
+      -- the command was applied; for a command that continues a FREEZE
+      -- or a custody, what it moved. `None` otherwise.
+    source : Optional Account
+      -- ^ The account debited or restrained.
+    destination : Optional Account
+      -- ^ The account credited, including a custody account.
+    restriction : Optional Restriction
+    caseId : Text
+    authority : Authority
+    actors : [Party]
+      -- ^ The actors that applied the command.
+    provenance : Optional Text
+    appliedAt : Time
+      -- ^ Ledger time of the transaction that applied the command.
+    meta : Metadata
+  deriving (Eq, Show, Serializable)
+
+-- | View of a `RegulatoryReceiptLog`.
+data RegulatoryReceiptLogView = RegulatoryReceiptLogView with
+    admin : Party
+      -- ^ The registry that records receipts on this log.
+    meta : Metadata
+  deriving (Eq, Show, Serializable)
+
+-- | Result of recording a receipt. Empty, and kept for extensibility.
+data RegulatoryReceiptLog_RecordResult = RegulatoryReceiptLog_RecordResult {}
+  deriving (Serializable)
+
+-- | Reports receipts to their observers (section 8).
+interface RegulatoryReceiptLog where
+  viewtype RegulatoryReceiptLogView
+
+  regulatoryReceiptLog_recordImpl :
+    ContractId RegulatoryReceiptLog -> RegulatoryReceiptLog_Record
+      -> Update RegulatoryReceiptLog_RecordResult
+
+  nonconsuming choice RegulatoryReceiptLog_Record : RegulatoryReceiptLog_RecordResult
+    -- ^ Show one receipt to its observers.
+    with
+      admin : Party
+        -- ^ The registry recording the receipt.
+      receipt : RegulatoryReceipt
+      observers : [Party]
+        -- ^ The parties that receive the receipt (section 8).
+      extraArgs : ExtraArgs
+    observer observers
+    controller admin
+    do regulatoryReceiptLog_recordImpl this self arg

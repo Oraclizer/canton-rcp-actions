@@ -1,0 +1,675 @@
+-- Copyright (c) 2026 Oraclizer Labs, Inc.
+-- SPDX-License-Identifier: Apache-2.0
+
+-- | How the tests submit to the registry and read the ledger.
+--
+-- Every command, transfer, and mint that succeeds in a test goes through this
+-- module, which checks what holds for all of them: what the receipt and the
+-- events of a command have to say (section 8), and how marked holdings and the
+-- effects in force have to agree (section 7).
+module RcpActions.Conformance.Harness where
+
+import DA.Action (unless, when)
+import DA.Assert ((===))
+import DA.Foldable (forA_)
+import DA.List (dedup, sort, sortOn)
+import DA.Map (Map)
+import DA.Map qualified as Map
+import DA.Optional (catOptionals, isNone, isSome, listToOptional, mapOptional, optionalToList)
+import DA.Text qualified as T
+import DA.TextMap qualified as TextMap
+import DA.Time (hours, addRelTime)
+import Daml.Script
+
+import Splice.Api.Token.HoldingV2
+import Splice.Api.Token.MetadataV1
+import Splice.Api.Token.Regulatory.V1
+import Splice.Api.Token.TransferEventsV2
+import Splice.Api.Token.TransferInstructionV2
+
+import RcpActions.Conformance.RegistryUnderTest
+import RcpActions.Conformance.Scenario
+import RcpActions.Conformance.Violation
+
+
+-- Names of the CIP
+-------------------
+
+-- | Prefix of the names that the CIP defines, until it has a number. The suite
+-- states the names itself, so that it does not take them from the registry.
+cipPrefix : Text
+cipPrefix = "cip-tbd/"
+
+effectsKey, commandIdKey, actionKey, caseIdKey, reasonKey : Text
+effectsKey = cipPrefix <> "reg-effects"
+commandIdKey = cipPrefix <> "reg-command-id"
+actionKey = cipPrefix <> "reg-action"
+caseIdKey = cipPrefix <> "reg-case-id"
+reasonKey = "splice.lfdecentralizedtrust.org/reason"
+
+
+-- Commands
+-----------
+
+-- | What the tests look at after a command was applied.
+data Applied = Applied with
+    receipt : RegulatoryReceipt
+    receiptObservers : [Party]
+    effectCid : Optional (ContractId RegulatoryEffect)
+    events : [EventLog_HoldingsChange]
+
+-- | Have actors apply a command, with everything that the registry supplies
+-- them for it.
+apply : IsCommand c => Scenario -> [Party] -> c -> [ContractId Holding] -> Script Applied
+apply s actors command inputHoldingCids = do
+  access <- commandAccess s.registry (toCommand command) inputHoldingCids
+  applyWith s actors (actAs actors <> discloseMany access.disclosures)
+    (toCommand command) inputHoldingCids
+    (exerciseFactory access actors (toCommand command) inputHoldingCids)
+
+-- | Have the court apply a command that it orders.
+byCourt : IsCommand c => Scenario -> c -> [ContractId Holding] -> Script Applied
+byCourt s = apply s [s.court]
+
+-- | Have the regulator apply a command that it orders.
+byRegulator : IsCommand c => Scenario -> c -> [ContractId Holding] -> Script Applied
+byRegulator s command = apply s [s.regulator] (orderedBy (regulatorOrder s) command)
+
+-- | Have the court and the registry apply a command of the court together.
+-- Some commands need the registry among their actors, because only the
+-- registry can tell what an account holds.
+byCourtWithRegistry : IsCommand c => Scenario -> c -> [ContractId Holding] -> Script Applied
+byCourtWithRegistry s = apply s [s.court, s.registry.admin]
+
+-- | The same for a command of the regulator.
+byRegulatorWithRegistry : IsCommand c => Scenario -> c -> [ContractId Holding] -> Script Applied
+byRegulatorWithRegistry s command =
+  apply s [s.regulator, s.registry.admin] (orderedBy (regulatorOrder s) command)
+
+-- | Have the registry apply a command of the court. The attribution to the
+-- court rests on the registry's record.
+byRegistry : IsCommand c => Scenario -> c -> [ContractId Holding] -> Script Applied
+byRegistry s command = apply s [s.registry.admin] (orderedBy (onRecord (courtOrder s)) command)
+
+-- | An authority that does not confirm the transaction itself.
+onRecord : Authority -> Authority
+onRecord authority = authority with party = None
+
+-- | Exercise the factory choice for a command.
+exerciseFactory
+  : Access RegulatoryActionFactory -> [Party] -> RegulatoryCommand -> [ContractId Holding]
+  -> Commands RegulatoryActionResult
+exerciseFactory access actors command inputHoldingCids = case command of
+  RC_Action action -> exerciseCmd access.factoryCid RegulatoryActionFactory_Apply with
+    actors; command = action; inputHoldingCids; extraArgs = access.extraArgs
+  RC_Reversal reversal -> exerciseCmd access.factoryCid RegulatoryActionFactory_Reverse with
+    actors; command = reversal; inputHoldingCids; extraArgs = access.extraArgs
+
+-- | Submit something that applies a command for the actors given, and check
+-- what has to hold after every command.
+applyWith
+  : Scenario -> [Party] -> SubmitOptions -> RegulatoryCommand -> [ContractId Holding]
+  -> Commands RegulatoryActionResult -> Script Applied
+applyWith s actors options command inputHoldingCids commands = do
+  (ended, overridden) <- effectsNamedBy s command
+  before <- holdingsOfRegistry s
+  now <- getTime
+  (result, tree) <- submitResultAndTree options commands
+  after <- holdingsOfRegistry s
+  (receipt, effectCid) <- case result.output of
+    RegulatoryActionResult_Applied receipt effectCid -> pure (receipt, effectCid)
+    RegulatoryActionResult_Pending _ -> fail "the command is pending"
+
+  -- Section 8: the command has one receipt, recorded by the registry.
+  let records = mapOptional (\e -> fromAnyChoice @RegulatoryReceiptLog e.argument) (exercisesIn tree)
+      events = mapOptional (\e -> fromAnyChoice @EventLog e.argument) (exercisesIn tree)
+  [record] <- pure (records : [RegulatoryReceiptLog_Record])
+  record.admin === s.registry.admin
+  record.receipt === receipt
+
+  -- Section 4: every input holding is archived.
+  expect "an input holding is still active" (all (\cid -> isNone (Map.lookup cid after)) inputHoldingCids)
+
+  -- Section 8: the events explain the change and name the command.
+  checkEvents s tree before after events
+  forA_ events $ \event -> do
+    let values = event.extraArgs.meta.values
+    TextMap.lookup commandIdKey values === Some receipt.commandId
+    TextMap.lookup actionKey values === Some (nameOf receipt.kind)
+    TextMap.lookup caseIdKey values === Some receipt.caseId
+    expect "the event gives no reason" (isSome (TextMap.lookup reasonKey values))
+    expect "the event has other keys under the prefix of the CIP" $
+      all (`elem` [commandIdKey, actionKey, caseIdKey])
+        (filter (T.isPrefixOf cipPrefix) (map fst (TextMap.toList values)))
+
+  let moved = [(event.account, leg) | event <- events, leg <- event.transferLegSides, leg.side == SenderSide]
+  checkMarks s
+  checkReceipt s command actors now ended overridden moved receipt
+  checkNotice command actors overridden receipt record.observers
+  checkEffects s now ended overridden moved receipt record.observers effectCid
+  pure Applied with receipt; receiptObservers = record.observers; effectCid; events
+
+-- | An effect as it was before a command.
+data Named = Named with
+    effectCid : ContractId RegulatoryEffect
+    effect : RegulatoryEffectView
+    observers : [Party]
+      -- ^ The parties of the scenario that see it.
+
+-- | The effect that a command ends, if any, and those that it overrides.
+effectsNamedBy : Scenario -> RegulatoryCommand -> Script (Optional Named, [Named])
+effectsNamedBy s command = case command of
+    RC_Action action -> do
+      ended <- mapA named (optionalToList action.continues)
+      overridden <- mapA named action.overrides
+      pure (listToOptional ended, overridden)
+    RC_Reversal reversal -> do
+      ended <- named reversal.effectCid
+      pure (Some ended, [])
+  where
+    named effectCid = do
+      Some effect <- queryInterfaceContractId s.registry.admin effectCid
+      observers <- observersOf s effectCid
+      pure Named with effectCid; effect; observers
+
+-- | The parties of the scenario, besides the registry, that see an effect
+-- without any disclosure.
+observersOf : Scenario -> ContractId RegulatoryEffect -> Script [Party]
+observersOf s effectCid = do
+  seen <- forA (partiesOf s) $ \party -> do
+    effect <- queryInterfaceContractId party effectCid
+    pure (party, isSome effect)
+  pure [party | (party, sees) <- seen, sees]
+
+-- | Check each field of a receipt against the command and against what the
+-- transaction did (sections 4, 8, and 9). `moved` has the sender's side of each
+-- transfer leg with the account that it debits.
+checkReceipt
+  : Scenario -> RegulatoryCommand -> [Party] -> Time -> Optional Named -> [Named]
+  -> [(Account, TransferLegSide)] -> RegulatoryReceipt -> Script ()
+checkReceipt s command actors now ended overridden moved receipt = do
+  marked <- case accountInScope receipt.scope of
+    Some account -> quantityMarked s account receipt.commandId
+    None -> pure 0.0
+  let quantity = sum [leg.amount | (_, leg) <- moved]
+      endedEffect = fmap (.effect) ended
+      subject = accountInScope receipt.scope
+  expected <- case (command, endedEffect) of
+    (RC_Action action, _) -> pure RegulatoryReceipt with
+      admin = s.registry.admin
+      commandId = action.commandId
+      kind = RCK_Action action.action
+      parentCommandId = fmap (.commandId) endedEffect
+      overridden = sort (map (.effect.commandId) overridden)
+      instrumentId = action.instrumentId
+      scope = action.scope
+      amount = action.amount
+      restrained = case action.action of
+        RA_Freeze -> marked <$ action.amount
+        RA_Restrict -> None
+        _ | fmap (.action) endedEffect `elem` [Some RA_Freeze, Some RA_Seize] -> Some quantity
+        _ -> None
+      source = optional subject Some (endedEffect >>= (.custody))
+      destination = case action.action of
+        -- The registry chooses the id of a custody account.
+        RA_Seize -> Some Account with
+          owner = subject >>= (.owner)
+          provider = action.custodian
+          id = optional "" (.id) receipt.destination
+        _ -> action.destination
+      restriction = action.restriction
+      caseId = action.caseId
+      authority = action.authority
+      actors = sort actors
+      provenance = action.provenance
+      appliedAt = now
+      meta = action.meta
+    (RC_Reversal reversal, Some effect) -> pure RegulatoryReceipt with
+      admin = s.registry.admin
+      commandId = reversal.commandId
+      kind = RCK_Reversal reversal.reversal
+      parentCommandId = Some effect.commandId
+      overridden = []
+      instrumentId = effect.instrumentId
+      scope = effect.scope
+      amount = None
+      restrained = None
+      source = optional subject Some effect.custody
+      -- Where a RELEASE goes depends on the custody that it passes through.
+      destination = if reversal.reversal == RR_Release then receipt.destination else None
+      restriction = effect.restriction
+      caseId = effect.caseId
+      authority = reversal.authority
+      actors = sort actors
+      provenance = reversal.provenance
+      appliedAt = now
+      meta = reversal.meta
+    (RC_Reversal _, None) -> fail "the reversal names no effect"
+  (receipt with overridden = sort receipt.overridden; actors = sort receipt.actors) === expected
+
+  -- What moved went from the source to the destination, and a command that
+  -- states an amount moved that amount.
+  forA_ moved $ \(debited, leg) ->
+    (Some debited, Some leg.otherside) === (receipt.source, receipt.destination)
+  let moves = receipt.kind `elem` map RCK_Action [RA_Seize, RA_Confiscate, RA_Liquidate, RA_Recover]
+  forA_ (optionalToList receipt.amount) $ \amount -> when moves (quantity === amount)
+  -- Holdings stay with the holder, except in a disposition.
+  when (receipt.kind `elem` [RCK_Action RA_Seize, RCK_Reversal RR_Release]) $
+    (receipt.destination >>= (.owner)) === (subject >>= (.owner))
+  when (receipt.kind == RCK_Action RA_Seize) $
+    expect "the destination of a SEIZE is not a custody account"
+      (optional False isCustodyAccount receipt.destination)
+
+-- | Check who receives the receipt of a command (section 8): the actors, the
+-- authority's party, and the observers named, and besides them the parties of
+-- the accounts involved and the observers of each effect that the command
+-- overrides. If the order forbids notice, the holder and the provider of its
+-- account are left out, unless they have another part in the command.
+checkNotice
+  : RegulatoryCommand -> [Party] -> [Named] -> RegulatoryReceipt -> [Party] -> Script ()
+checkNotice command actors overridden receipt observers = do
+  let (named, meta) = case command of
+        RC_Action action -> (action.observers, action.meta)
+        RC_Reversal reversal -> (reversal.observers, reversal.meta)
+      required = actors ++ optionalToList receipt.authority.party ++ named
+      subject = accountInScope receipt.scope
+      accounts = catOptionals [subject, receipt.source, receipt.destination]
+      scopes = mapOptional (\effect -> accountInScope effect.effect.scope) overridden
+      isHolders account = account.owner == (subject >>= (.owner))
+      holderSide account = optionalToList account.owner ++
+        if isCustodyAccount account then [] else optionalToList account.provider
+      holders = concatMap holderSide (filter isHolders (accounts ++ scopes))
+      others = [party | account <- accounts, party <- accountParties account
+        , not (isHolders account) || party `notElem` holderSide account]
+      forbidden = if withholdsNotice meta then filter (`notElem` (required ++ others)) holders else []
+      due = concatMap accountParties accounts ++ concatMap (.observers) overridden
+  expect "the receipt does not reach the actors, the authority's party, and the observers named"
+    (all (`elem` observers) required)
+  expect "the receipt does not reach a party of the accounts or an observer of an overridden effect"
+    (all (`elem` observers) (filter (`notElem` forbidden) due))
+  expect "the receipt reaches the holder although the order forbids notice"
+    (all (`notElem` observers) forbidden)
+
+-- | The owner and the provider of an account.
+accountParties : Account -> [Party]
+accountParties account = optionalToList account.owner ++ optionalToList account.provider
+
+-- | Whether an account is one into which a SEIZE moves holdings (section 7).
+isCustodyAccount : Account -> Bool
+isCustodyAccount account = (cipPrefix <> "custody/") `T.isPrefixOf` account.id
+
+-- | Check the effects that a command created, ended, or overrode (sections 6
+-- to 9).
+checkEffects
+  : Scenario -> Time -> Optional Named -> [Named] -> [(Account, TransferLegSide)]
+  -> RegulatoryReceipt -> [Party] -> Optional (ContractId RegulatoryEffect) -> Script ()
+checkEffects s now ended overridden moved receipt observers effectCid = do
+  -- An effect that the command created states the command, and the parties that
+  -- received the receipt see it.
+  let creates = receipt.kind `elem` map RCK_Action [RA_Freeze, RA_Restrict, RA_Seize]
+  isSome effectCid === creates
+  forA_ (optionalToList effectCid) $ \cid -> do
+    Some effect <- queryInterfaceContractId s.registry.admin cid
+    RCK_Action action <- pure receipt.kind
+    let quantity = sum [leg.amount | (_, leg) <- moved]
+        amount = if action == RA_Seize then Some quantity else receipt.amount
+    effect === RegulatoryEffectView with
+      admin = s.registry.admin
+      commandId = receipt.commandId
+      action
+      instrumentId = receipt.instrumentId
+      scope = receipt.scope
+      amount
+      restrained = effect.restrained
+      custody = if action == RA_Seize then receipt.destination else None
+      restriction = receipt.restriction
+      caseId = receipt.caseId
+      authority = receipt.authority
+      since = now
+      meta = receipt.meta
+    checkStatement s effect
+    seenBy <- observersOf s cid
+    seenBy === filter (`elem` observers) (partiesOf s)
+
+  -- The effect that the command ended is gone. An overridden one is recreated
+  -- and states what it restrains now. Everything else about it is as before.
+  forA_ (optionalToList ended) $ \before -> do
+    active <- queryInterfaceContractId s.registry.admin before.effectCid
+    expect "the effect that the command ends is still in force" (isNone active)
+  forA_ overridden (checkRecreated s)
+
+-- | Check that an effect was recreated as it was, with what it restrains now.
+checkRecreated : Scenario -> Named -> Script ()
+checkRecreated s before = do
+  (cid, effect) <- effectOf s before.effect.commandId
+  expect "the effect was not recreated" (cid /= before.effectCid)
+  effect === before.effect with restrained = effect.restrained
+  checkStatement s effect
+  observersOf s cid `yields` before.observers
+
+-- | Check that the registry rejects a command for the violation given.
+rejects
+  : IsCommand c => Scenario -> Violation -> [Party] -> c -> [ContractId Holding] -> Script ()
+rejects s violation actors command inputHoldingCids = do
+  access <- commandAccess s.registry (toCommand command) inputHoldingCids
+  mustFail violation (actAs actors <> discloseMany access.disclosures)
+    (exerciseFactory access actors (toCommand command) inputHoldingCids)
+
+-- | Check that a submission fails and that it does so for the violation given.
+mustFail : Violation -> SubmitOptions -> Commands a -> Script ()
+mustFail violation options commands = do
+  submitMustFail options commands
+  outcome <- trySubmit options commands
+  case outcome of
+    Left failure -> unless (any (`T.isInfixOf` show failure) (complaints violation)) $
+      fail ("expected a rejection for " <> show violation <> ", but got: " <> show failure)
+    Right _ -> fail "the submission succeeded"
+
+
+-- Ordinary operations
+----------------------
+
+-- | Issue a quantity to an account.
+mint : Scenario -> Account -> Decimal -> Script [ContractId Holding]
+mint s account amount = mintWithLock s account amount None
+
+-- | Issue a quantity with a lock for a purpose outside the CIP.
+mintWithLock : Scenario -> Account -> Decimal -> Optional Lock -> Script [ContractId Holding]
+mintWithLock s account amount lock = do
+  commands <- issuance s.registry s.instrumentId account amount lock
+  observing s (actAs s.registry.admin) commands
+
+-- | A transfer that the owner of the sending account asks for now.
+transferOf : Scenario -> Account -> Account -> Decimal -> [ContractId Holding] -> Script Transfer
+transferOf s sender receiver amount inputHoldingCids = do
+  now <- getTime
+  pure Transfer with
+    sender
+    receiver
+    amount
+    instrumentId = s.instrumentId
+    requestedAt = now
+    executeBefore = now `addRelTime` hours 1
+    inputHoldingCids
+    meta = emptyMetadata
+
+-- | Have the owner of an account transfer from it.
+transferFrom
+  : Scenario -> Account -> Account -> Decimal -> [ContractId Holding]
+  -> Script TransferInstructionResult
+transferFrom s sender receiver amount inputHoldingCids = do
+  (options, commands) <- transferBy s (optionalToList sender.owner)
+    =<< transferOf s sender receiver amount inputHoldingCids
+  observing s options commands
+
+-- | Check that the registry rejects a transfer by the owner of the sending
+-- account for the violation given.
+rejectsTransfer : Scenario -> Violation -> Account -> Account -> Decimal -> [ContractId Holding] -> Script ()
+rejectsTransfer s violation sender = rejectsTransferBy s violation (optionalToList sender.owner) sender
+
+-- | Check that the registry rejects a transfer by the given actors.
+rejectsTransferBy
+  : Scenario -> Violation -> [Party] -> Account -> Account -> Decimal -> [ContractId Holding] -> Script ()
+rejectsTransferBy s violation actors sender receiver amount inputHoldingCids = do
+  (options, commands) <- transferBy s actors =<< transferOf s sender receiver amount inputHoldingCids
+  mustFail violation options commands
+
+-- | A transfer by the given actors, with everything that the registry supplies
+-- them for it.
+transferBy : Scenario -> [Party] -> Transfer -> Script (SubmitOptions, Commands TransferInstructionResult)
+transferBy s actors instructed = do
+  access <- transferAccess s.registry instructed
+  pure
+    ( actAs actors <> discloseMany access.disclosures
+    , exerciseCmd access.factoryCid TransferFactory_Transfer with
+        transfer = instructed; actors; extraArgs = access.extraArgs )
+
+-- | Have the registry mark holdings that a FREEZE restrains without a mark.
+mark : Scenario -> Account -> [ContractId Holding] -> Script [ContractId Holding]
+mark s account holdingCids = do
+  commands <- marking s.registry s.instrumentId account holdingCids
+  observing s (actAs s.registry.admin) commands
+
+-- | Have the registry merge holdings that carry the same marks.
+merge : Scenario -> Account -> [ContractId Holding] -> Script (ContractId Holding)
+merge s account holdingCids = do
+  commands <- merging s.registry s.instrumentId account holdingCids
+  observing s (actAs s.registry.admin) commands
+
+-- | Have the registry recreate an effect whose view trails, and check that the
+-- view then states what the effect restrains.
+refresh : Scenario -> Text -> Script InForce
+refresh s commandId = do
+  (effectCid, before) <- effectOf s commandId
+  observers <- observersOf s effectCid
+  commands <- refreshing s.registry effectCid
+  submit s.registry.admin commands
+  checkRecreated s Named with effectCid; effect = before; observers
+  effectOf s commandId
+
+-- | Submit an operation that is no command, and check its events and the
+-- marks that it leaves.
+observing : Scenario -> SubmitOptions -> Commands a -> Script a
+observing s options commands = do
+  before <- holdingsOfRegistry s
+  (result, tree) <- submitResultAndTree options commands
+  after <- holdingsOfRegistry s
+  checkEvents s tree before after (mapOptional (\e -> fromAnyChoice @EventLog e.argument) (exercisesIn tree))
+  checkMarks s
+  pure result
+
+
+-- Reading the ledger
+---------------------
+
+type Holdings = Map (ContractId Holding) HoldingView
+
+-- | All holdings that the registry has issued.
+holdingsOfRegistry : Scenario -> Script Holdings
+holdingsOfRegistry s = do
+  found <- queryInterface @Holding s.registry.admin
+  pure (Map.fromList [(cid, holding) | (cid, Some holding) <- found])
+
+-- | The holdings of an account, the larger ones first.
+holdingsOf : Scenario -> Account -> Script [(ContractId Holding, HoldingView)]
+holdingsOf s account = do
+  holdings <- Map.toList <$> holdingsOfRegistry s
+  pure $ sortOn (\(_, holding) -> (negate holding.amount, sort (marksOf holding))) $
+    filter (\(_, holding) -> holding.account == account) holdings
+
+-- | What an account holds: the amount of each holding with the effects that it
+-- lists, the larger ones first. The effects are sorted, since the CIP gives
+-- their order on a holding no meaning.
+contentsOf : Scenario -> Account -> Script [(Decimal, [Text])]
+contentsOf s account =
+  map (\(_, holding) -> (holding.amount, sort (marksOf holding))) <$> holdingsOf s account
+
+-- | The holdings of an account that list an effect, or all that list none.
+holdingsMarked : Scenario -> Account -> Text -> Script [ContractId Holding]
+holdingsMarked s account commandId = do
+  holdings <- holdingsOf s account
+  pure [cid | (cid, holding) <- holdings, commandId `elem` marksOf holding]
+
+holdingsUnmarked : Scenario -> Account -> Script [ContractId Holding]
+holdingsUnmarked s account = do
+  holdings <- holdingsOf s account
+  pure [cid | (cid, holding) <- holdings, null (marksOf holding)]
+
+-- | The quantity that an account holds.
+balanceOf : Scenario -> Account -> Script Decimal
+balanceOf s account = sum . map fst <$> contentsOf s account
+
+-- | The quantity of an account that lists an effect.
+quantityMarked : Scenario -> Account -> Text -> Script Decimal
+quantityMarked s account commandId =
+  sum . map fst . filter (\(_, marks) -> commandId `elem` marks) <$> contentsOf s account
+
+-- | The quantity of an account that lists no effect.
+quantityUnmarked : Scenario -> Account -> Script Decimal
+quantityUnmarked s account = sum . map fst . filter (null . snd) <$> contentsOf s account
+
+-- | The effects that a holding lists (section 7, "Marked holdings").
+marksOf : HoldingView -> [Text]
+marksOf holding = optional [] (T.splitOn ",") (TextMap.lookup effectsKey holding.meta.values)
+
+-- | The registry's factory, as a party reads it to whom it is disclosed.
+factoryOf : Scenario -> Script RegulatoryActionFactoryView
+factoryOf s = do
+  access <- pendingAccess s.registry
+  submit (actAs s.stranger <> discloseMany access.disclosures) $
+    exerciseCmd access.factoryCid RegulatoryActionFactory_PublicFetch with actors = [s.stranger]
+
+-- | The effects in force, read as section 7 has it: with an interface query.
+effectsInForce : Scenario -> Script [InForce]
+effectsInForce s = do
+  found <- queryInterface @RegulatoryEffect s.registry.admin
+  pure [(cid, effect) | (cid, Some effect) <- found]
+
+-- | The effect in force that a command created.
+effectOf : Scenario -> Text -> Script InForce
+effectOf s commandId = do
+  effects <- filter (\(_, effect) -> effect.commandId == commandId) <$> effectsInForce s
+  case effects of
+    [inForce] -> pure inForce
+    _ -> fail ("expected one effect of " <> commandId <> ", but found " <> show (length effects))
+
+-- | The commandIds of the effects in force.
+commandsInForce : Scenario -> Script [Text]
+commandsInForce s = sort . map (\(_, effect) -> effect.commandId) <$> effectsInForce s
+
+-- | What an effect states about its amount: `amount` and `restrained`.
+statementOf : Scenario -> Text -> Script (Optional Decimal, Optional Decimal)
+statementOf s commandId = do
+  (_, effect) <- effectOf s commandId
+  pure (effect.amount, effect.restrained)
+
+-- | All exercises in a transaction.
+exercisesIn : TransactionTree -> [Exercised]
+exercisesIn tree = concatMap exercisesFrom tree.rootEvents
+
+exercisesFrom : TreeEvent -> [Exercised]
+exercisesFrom event = case event of
+  ExercisedEvent exercised -> exercised :: concatMap exercisesFrom exercised.childEvents
+  CreatedEvent _ -> []
+
+-- | All contracts that a transaction created.
+creationsIn : TransactionTree -> [Created]
+creationsIn tree = concatMap creationsFrom tree.rootEvents
+
+creationsFrom : TreeEvent -> [Created]
+creationsFrom event = case event of
+  ExercisedEvent exercised -> concatMap creationsFrom exercised.childEvents
+  CreatedEvent created -> [created]
+
+
+-- Checks
+---------
+
+expect : Text -> Bool -> Script ()
+expect complaintIfNot condition = unless condition (fail complaintIfNot)
+
+-- | Check what a query returns.
+yields : (Eq a, Show a) => Script a -> a -> Script ()
+yields query expected = do
+  actual <- query
+  actual === expected
+
+-- | Check that events explain how a transaction changed the holdings: that
+-- they report every holding that it created or archived once, in the account
+-- it belongs to, and that their transfer legs add up to the change (CIP-0112).
+-- A holding that the transaction both created and archived is reported as well.
+checkEvents
+  : Scenario -> TransactionTree -> Holdings -> Holdings -> [EventLog_HoldingsChange] -> Script ()
+checkEvents s tree before after events = do
+  let created = Map.fromList (mapOptional asHolding (creationsIn tree))
+      known = Map.union before created
+      archived = [cid | (cid, _) <- Map.toList known, isNone (Map.lookup cid after)]
+  sort (concatMap (.inputHoldingCids) events) === sort archived
+  sort (concatMap (.outputHoldingCids) events) === sort (map fst (Map.toList created))
+  forA_ events $ \event -> do
+    let inputs = mapOptional (`Map.lookup` known) event.inputHoldingCids
+        outputs = mapOptional (`Map.lookup` known) event.outputHoldingCids
+        signed leg = if leg.side == SenderSide then negate leg.amount else leg.amount
+    event.admin === s.registry.admin
+    expect "an event reports a holding of another account"
+      (all (\holding -> holding.account == event.account) (inputs ++ outputs))
+    sum (map (.amount) outputs) - sum (map (.amount) inputs) === sum (map signed event.transferLegSides)
+    expect "an event does not reach the parties of its account" $
+      all (`elem` event.observers) (accountParties event.account)
+    expect "a transfer leg names another instrument" $
+      all (\leg -> leg.instrumentId == s.instrumentId.id) event.transferLegSides
+    -- The other side of each leg is reported too, unless it is a special account.
+    forA_ event.transferLegSides $ \leg -> when (isSome leg.otherside.owner) $
+      expect "only one side of a transfer leg is reported" $ any (\other ->
+        other.account == leg.otherside
+        && any (\counterpart ->
+             counterpart.transferLegId == leg.transferLegId
+             && counterpart.side /= leg.side
+             && counterpart.otherside == event.account
+             && counterpart.amount == leg.amount) other.transferLegSides) events
+
+-- | Check that marked holdings and the effects in force agree (section 7).
+checkMarks : Scenario -> Script ()
+checkMarks s = do
+  effects <- map snd <$> effectsInForce s
+  holdings <- Map.values <$> holdingsOfRegistry s
+  forA_ holdings $ \holding -> do
+    let marks = marksOf holding
+        restraining = filter (\effect -> effect.commandId `elem` marks) effects
+        inCustody = filter (\effect -> effect.custody == Some holding.account) effects
+    -- The list names effects in force on the holding's account, each once.
+    sort (map (.commandId) restraining) === sort marks
+    dedup marks === marks
+    expect "a holding lists an effect that does not restrain holdings of its account" $
+      all (\effect ->
+        effect.action `elem` [RA_Freeze, RA_Seize]
+        && effect.instrumentId == holding.instrumentId
+        && restrictedAccount effect == Some holding.account) restraining
+    expect "a holding counts toward two FREEZE effects with an amount" $
+      length (filter (\effect -> effect.action == RA_Freeze && isSome effect.amount) restraining) <= 1
+    expect "a custody holding is not marked" $
+      all (\effect -> effect.commandId `elem` marks) inCustody
+    -- The lock of a marked holding never expires and tells nothing of the case.
+    unless (null marks) $ do
+      Some lock <- pure holding.lock
+      (lock.expiresAt, lock.expiresAfter) === (None, None)
+      expect "the context of the lock does not start with the prefix of the CIP"
+        (optional False (T.isPrefixOf cipPrefix) lock.context)
+      expect "the lock is not held by the registry and, in custody, the custodian" $
+        all (`elem` lock.holders)
+          (s.registry.admin :: concatMap (optionalToList . (.provider)) (mapOptional (.custody) inCustody))
+    -- No other key under the prefix of the CIP is written.
+    filter (T.isPrefixOf cipPrefix) (map fst (TextMap.toList holding.meta.values))
+      === [effectsKey | not (null marks)]
+
+-- | Check that the view of an effect states what the holdings of its account
+-- say it restrains.
+checkStatement : Scenario -> RegulatoryEffectView -> Script ()
+checkStatement s effect = do
+  marked <- case restrictedAccount effect of
+    Some account -> quantityMarked s account effect.commandId
+    None -> pure 0.0
+  effect.restrained === (marked <$ effect.amount)
+
+-- | The account whose holdings an effect restrains or whose operations it bars.
+restrictedAccount : RegulatoryEffectView -> Optional Account
+restrictedAccount effect = optional (accountInScope effect.scope) Some effect.custody
+
+-- | The account that a scope names, or `None` for the instrument as a whole.
+accountInScope : Scope -> Optional Account
+accountInScope scope = case scope of
+  Scope_Account account -> Some account
+  Scope_Instrument -> None
+
+-- | The name of an action or a reversal in the event log (section 8).
+nameOf : RegulatoryCommandKind -> Text
+nameOf kind = case kind of
+  RCK_Action RA_Freeze -> "freeze"
+  RCK_Action RA_Seize -> "seize"
+  RCK_Action RA_Confiscate -> "confiscate"
+  RCK_Action RA_Liquidate -> "liquidate"
+  RCK_Action RA_Restrict -> "restrict"
+  RCK_Action RA_Recover -> "recover"
+  RCK_Reversal RR_Unfreeze -> "unfreeze"
+  RCK_Reversal RR_Release -> "release"
+  RCK_Reversal RR_Unrestrict -> "unrestrict"

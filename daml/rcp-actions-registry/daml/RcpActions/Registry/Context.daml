@@ -1,0 +1,62 @@
+-- Copyright (c) 2026 Oraclizer Labs, Inc.
+-- SPDX-License-Identifier: Apache-2.0
+
+-- | The contracts that the registry supplies with a transfer or a command.
+--
+-- The interface choices carry them in their choice context, as in the token
+-- standard. The registry hands out the context, together with the disclosure
+-- of the contracts it names, to the owners who transfer and to the actors it
+-- accepts (section 5).
+module RcpActions.Registry.Context where
+
+import DA.Optional (mapOptional)
+import DA.TextMap qualified as TextMap
+
+import Splice.Api.Token.MetadataV1
+
+import RcpActions.Registry.Guard
+import RcpActions.Registry.Names
+import RcpActions.Registry.UnusedIds
+
+
+-- | The contracts in a choice context of this registry.
+data SuppliedContracts = SuppliedContracts with
+    guardCids : [ContractId Guard]
+      -- ^ The guards of the accounts that the operation touches. A transfer
+      -- and a command on an instrument also need the guard of the instrument.
+      -- A RELEASE out of a second custody also needs the guards of the accounts
+      -- from which the holdings were taken before.
+    commandIdsCid : Optional (ContractId UnusedIds)
+      -- ^ For a command: the unused ids among which its `commandId` falls.
+    caseIdsCid : Optional (ContractId UnusedIds)
+      -- ^ For a command that starts a case: the same for its `caseId`.
+  deriving (Eq, Show)
+
+-- | Write the contracts into a choice context.
+toContext : SuppliedContracts -> ChoiceContext
+toContext supplied = ChoiceContext with
+    values = TextMap.fromList $
+      (guardsKey, AV_List (map contract supplied.guardCids)) ::
+      mapOptional entry [(commandIdsKey, supplied.commandIdsCid), (caseIdsKey, supplied.caseIdsCid)]
+  where
+    contract cid = AV_ContractId (coerceContractId cid)
+    entry (key, cid) = fmap (\found -> (key, contract found)) cid
+
+-- | Read the contracts from a choice context. What the context lacks is left
+-- out, and the operation fails where it needs it.
+fromContext : ChoiceContext -> SuppliedContracts
+fromContext context = SuppliedContracts with
+    guardCids = case TextMap.lookup guardsKey context.values of
+      Some (AV_List values) -> mapOptional contract values
+      _ -> []
+    commandIdsCid = TextMap.lookup commandIdsKey context.values >>= contract
+    caseIdsCid = TextMap.lookup caseIdsKey context.values >>= contract
+  where
+    contract value = case value of
+      AV_ContractId cid -> Some (coerceContractId cid)
+      _ -> None
+
+guardsKey, commandIdsKey, caseIdsKey : Text
+guardsKey = registryPrefix <> "guards"
+commandIdsKey = registryPrefix <> "unused-command-ids"
+caseIdsKey = registryPrefix <> "unused-case-ids"

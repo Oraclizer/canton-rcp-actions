@@ -1,0 +1,96 @@
+-- Copyright (c) 2026 Oraclizer Labs, Inc.
+-- SPDX-License-Identifier: Apache-2.0
+
+-- | The effect contracts of this registry (section 7).
+--
+-- An effect contract states what the effect restrained when the contract was
+-- created. The guard of the account keeps what has changed since, because an
+-- operation such as a transfer changes it without seeing the effect. The two
+-- together give what the effect restrains now. For a FREEZE without an amount,
+-- neither of them states a quantity.
+module RcpActions.Registry.Effect where
+
+import DA.Optional (isSome)
+
+import Splice.Api.Token.HoldingV2
+import Splice.Api.Token.Regulatory.V1
+
+import RcpActions.Registry.Guard
+import RcpActions.Registry.Restraint
+
+
+-- | A FREEZE, a RESTRICT, or a SEIZE in force.
+template RegistryEffect
+  with
+    statement : RegulatoryEffectView
+      -- ^ What the effect tells its observers.
+    watchers : [Party]
+      -- ^ The observers of the receipt of the command that created the effect
+      -- (section 8).
+  where
+    signatory statement.admin
+    observer watchers
+
+    ensure
+      statement.instrumentId.admin == statement.admin
+      && isSome statement.restrained == isSome statement.amount
+
+    interface instance RegulatoryEffect for RegistryEffect where
+      view = statement
+
+-- | An effect with its contract id.
+type InForce = (ContractId RegistryEffect, RegistryEffect)
+
+-- | Read an effect that a command names.
+fetchEffect : Party -> ContractId RegulatoryEffect -> Update InForce
+fetchEffect admin cid = do
+  let effectCid = fromInterfaceContractId @RegistryEffect cid
+  effect <- fetch effectCid
+  assertMsg "the effect is not one of this registry" (effect.statement.admin == admin)
+  pure (effectCid, effect)
+
+-- | The account that a scope names, or `None` for the instrument as a whole.
+scopeAccount : Scope -> Optional Account
+scopeAccount scope = case scope of
+  Scope_Account account -> Some account
+  Scope_Instrument -> None
+
+-- | The account whose holdings an effect restrains or whose operations it
+-- bars: the custody account for a SEIZE, and the account in scope otherwise.
+effectAccount : RegulatoryEffectView -> Optional Account
+effectAccount statement = case statement.custody of
+  Some custody -> Some custody
+  None -> scopeAccount statement.scope
+
+-- | The entry of a FREEZE or SEIZE effect in the restraints of its account.
+restraintOf : [Restraint] -> RegistryEffect -> Update Restraint
+restraintOf restraints effect =
+  case find (\restraint -> restraint.commandId == effect.statement.commandId) restraints of
+    Some restraint -> pure restraint
+    None -> abort "the guard does not list the effect among those that restrain holdings"
+
+-- | The quantity that carries the mark of a FREEZE or SEIZE effect now, or
+-- `None` for a FREEZE without an amount, of which only the registry can tell.
+markedNow : RegistryEffect -> Restraint -> Optional Decimal
+markedNow effect restraint = case restraint.reach of
+  Reach_Amount outstanding -> fmap (\amount -> amount - outstanding) effect.statement.amount
+  Reach_Everything -> None
+  Reach_Custody gained -> fmap (+ gained) effect.statement.restrained
+
+-- | Recreate a FREEZE or SEIZE effect so that it states what it restrains now,
+-- given the guard as it is after the operation that changed it.
+restate : Guard -> InForce -> Update (ContractId RegistryEffect)
+restate guard (effectCid, effect) = do
+  restrained <- markedNow effect <$> restraintOf guard.restraints effect
+  archive effectCid
+  create effect with statement.restrained = restrained
+
+-- | A guard after the effects that commands created have been stated anew: the
+-- guard counts what a custody gains from there.
+settled : [Text] -> Guard -> Guard
+settled commandIds guard = guard with restraints = map settle guard.restraints
+  where
+    settle restraint = case restraint.reach of
+      Reach_Custody _ | restraint.commandId `elem` commandIds ->
+        restraint with reach = Reach_Custody 0.0
+      _ -> restraint

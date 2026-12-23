@@ -1,0 +1,59 @@
+{
+  "license": {
+    "short": "Apache-2.0",
+    "name": "Apache License Version 2.0, January 2004"
+  },
+  "banner": {
+    "name": "canton-rcp-actions-banner",
+    "mobileHeight": 236
+  },
+  "diagrams": [
+    "action-path"
+  ],
+  "documents": [
+    "NOTICE",
+    "CITATION.cff",
+    "docs/conformance.md",
+    "docs/implementing.md",
+    "docs/reading-enforcement.md",
+    "docs/reference-registry.md",
+    "docs/rcp.md",
+    "docs/trust-boundaries.md",
+    "daml/splice-api-token-regulatory-v1/README.md",
+    "daml/rcp-actions-registry/README.md",
+    "daml/rcp-actions-conformance/README.md",
+    "multi-package.yaml",
+    "daml/package-ids.lock",
+    "scripts/build-and-test.sh",
+    "scripts/check-package-ids.sh",
+    "scripts/fetch-token-standard.sh",
+    "scripts/install-daml-sdk.sh",
+    "scripts/test-on-canton.sh",
+    ".github/scripts/verify-conformance.mjs",
+    ".github/workflows/release.yml"
+  ],
+  "facts": [
+    {
+      "badge": "daml",
+      "file": "daml/rcp-actions-registry/daml.yaml",
+      "pattern": "^sdk-version: ([0-9.]+)$"
+    },
+    {
+      "badge": "arXiv",
+      "file": "CITATION.cff",
+      "pattern": "doi: \"10\\.48550/arXiv\\.(2603\\.29278)\""
+    }
+  ],
+  "readme": [
+    "## Why typed actions",
+    "## What the reference registry does",
+    "## Packages",
+    "## How an order reaches a holding",
+    "## Getting started",
+    "## Conformance",
+    "## Assurance",
+    "## Status of the proposal",
+    "## Contributing, support, and security",
+    "## License"
+  ]
+}

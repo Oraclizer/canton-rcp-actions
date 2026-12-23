@@ -1,0 +1,92 @@
+-- Copyright (c) 2026 Oraclizer Labs, Inc.
+-- SPDX-License-Identifier: Apache-2.0
+
+-- | The names that this registry writes on the ledger or reads from it:
+-- metadata keys, the context of its locks, and the ids of special accounts.
+module RcpActions.Registry.Names where
+
+import DA.Text qualified as T
+
+import Splice.Api.Token.HoldingV2 (Account(..))
+
+
+-- Names that the CIP defines
+-----------------------------
+
+-- | Prefix of every name that the CIP defines.
+--
+-- The CIP has no number yet. When it is assigned one, "cip-tbd/" becomes
+-- "cip-<number>/" here and nowhere else in this package.
+cipPrefix : Text
+cipPrefix = "cip-tbd/"
+
+-- | On a marked holding: the commandIds of the effects that restrain it,
+-- separated by commas (section 7).
+effectsKey : Text
+effectsKey = cipPrefix <> "reg-effects"
+
+-- | On the event of a holding change that a command causes: the command's
+-- `commandId` (section 8).
+commandIdKey : Text
+commandIdKey = cipPrefix <> "reg-command-id"
+
+-- | On the same event: the name of the action or reversal (section 8).
+actionKey : Text
+actionKey = cipPrefix <> "reg-action"
+
+-- | On the same event: the command's `caseId` (section 8).
+caseIdKey : Text
+caseIdKey = cipPrefix <> "reg-case-id"
+
+-- | Context of the lock on a marked holding (section 7). It tells that the
+-- holding is restrained, and nothing about the case.
+markLockContext : Text
+markLockContext = cipPrefix <> "restrained"
+
+-- | Prefix of the ids of custody accounts (section 7).
+custodyIdPrefix : Text
+custodyIdPrefix = cipPrefix <> "custody/"
+
+-- | Whether an account was set up by a SEIZE.
+isCustodyAccount : Account -> Bool
+isCustodyAccount account = custodyIdPrefix `T.isPrefixOf` account.id
+
+
+-- Names that the token standard defines
+----------------------------------------
+
+-- | Metadata key of the human-readable reason of a holding change.
+reasonKey : Text
+reasonKey = "splice.lfdecentralizedtrust.org/reason"
+
+-- | The account that mints are reported to come from (CIP-0112).
+mintAccount : Account
+mintAccount = Account with owner = None; provider = None; id = "cip-112/mint"
+
+-- | The account that burned holdings are credited to (CIP-0112).
+burnAccount : Account
+burnAccount = Account with owner = None; provider = None; id = "cip-112/burn"
+
+-- | Metadata keys for the provider and the id of the account of a holding in
+-- the first version of the holding interface, which has no accounts (CIP-0112,
+-- section 5.1). The conversions of the token standard use the same keys.
+accountProviderKey, accountIdKey : Text
+accountProviderKey = "cip-112/account.provider"
+accountIdKey = "cip-112/account.id"
+
+
+-- Names of this registry
+-------------------------
+
+-- | Prefix of the metadata keys and of the choice context keys that this
+-- registry defines. The token standard recommends the DNS name of the app. A
+-- registry in use puts its own name here.
+registryPrefix : Text
+registryPrefix = "registry.example/"
+
+-- | Metadata key on a command. The value "true" says that the order forbids
+-- notifying the holder, so that the registry leaves the owner and the provider
+-- of the subject account out of the receipt's observers (section 8). A
+-- custodian and the parties of a destination still receive the receipt.
+withholdNoticeKey : Text
+withholdNoticeKey = registryPrefix <> "withhold-notice"

@@ -1,0 +1,496 @@
+-- Copyright (c) 2026 Oraclizer Labs, Inc.
+-- SPDX-License-Identifier: Apache-2.0
+
+-- | The registry that the suite tests.
+--
+-- This is the only module of the suite that knows the templates, the metadata
+-- keys, and the messages of the reference registry. It covers what the CIP
+-- leaves to each registry: how the registry is set up, how it opens accounts
+-- and issues holdings, which contracts it supplies with a transfer or a
+-- command, how a command tells it that the order forbids notice, which choices
+-- it has for its own upkeep, and how it words a rejection. To test another
+-- registry, replace this module and keep its functions.
+module RcpActions.Conformance.RegistryUnderTest where
+
+import DA.Action (void)
+import DA.Foldable (forA_)
+import DA.List (dedup, sortOn)
+import DA.Optional (catOptionals, optionalToList)
+import DA.Text (sha256)
+import DA.TextMap qualified as TextMap
+import Daml.Script
+
+import Splice.Api.Token.HoldingV2
+import Splice.Api.Token.MetadataV1
+import Splice.Api.Token.Regulatory.V1
+import Splice.Api.Token.TransferEventsV2
+import Splice.Api.Token.TransferInstructionV2
+
+import RcpActions.Registry
+
+import RcpActions.Conformance.Violation
+
+
+-- | A registry and its rules contracts.
+data Registry = Registry with
+    admin : Party
+    tokenRulesCid : ContractId TokenRules
+    enforcementRulesCid : ContractId EnforcementRules
+
+-- | What the suite asks of a registry's policy.
+data Policy = Policy with
+    instruments : [Text]
+    supportedActions : [RegulatoryAction]
+    accepted : [(Party, [RegulatoryAction], [Text])]
+      -- ^ The actors besides the registry, with the actions for which it
+      -- accepts them and the authorities whose orders they may bring.
+    authorityParties : [(Text, Party)]
+      -- ^ The authorities that act on the ledger, each with its own party.
+    superior : [(Text, Text)]
+      -- ^ Pairs of authorities of which the first may end what the second ordered.
+
+-- | A factory with what the registry supplies for one choice on it.
+data Access factory = Access with
+    factoryCid : ContractId factory
+    extraArgs : ExtraArgs
+    disclosures : [Disclosure]
+
+
+-- Setting up
+-------------
+
+-- | Set up a registry with the instruments of its policy.
+setUpRegistry : Party -> Policy -> Script Registry
+setUpRegistry admin policy = do
+  forA_ [IdKind_Command, IdKind_Case, IdKind_Guard] $ \kind ->
+    submit admin $ forA_ (firstGaps admin kind) createCmd
+  tokenRulesCid <- submit admin $ createCmd TokenRules with admin
+  enforcementRulesCid <- createEnforcementRules admin policy
+  let registry = Registry with admin; tokenRulesCid; enforcementRulesCid
+  forA_ policy.instruments $ \instrument ->
+    openInstrument registry InstrumentId with admin; id = instrument
+  pure registry
+
+-- | The same registry with another policy for commands.
+underPolicy : Registry -> Policy -> Script Registry
+underPolicy registry policy = do
+  enforcementRulesCid <- createEnforcementRules registry.admin policy
+  pure (registry with enforcementRulesCid)
+
+createEnforcementRules : Party -> Policy -> Script (ContractId EnforcementRules)
+createEnforcementRules admin policy = submit admin $ createCmd EnforcementRules with
+  admin
+  instruments = policy.instruments
+  supportedActions = policy.supportedActions
+  grants = [ActorGrant with party; actions; authorities | (party, actions, authorities) <- policy.accepted]
+  authorityParties = [AuthorityParty with authority; party | (authority, party) <- policy.authorityParties]
+  supersessions = [Supersession with superior; subordinate | (superior, subordinate) <- policy.superior]
+
+-- | Set up an instrument.
+openInstrument : Registry -> InstrumentId -> Script ()
+openInstrument registry instrumentId = submit registry.admin =<< opening registry instrumentId None
+
+-- | Open an account for an instrument.
+openAccount : Registry -> InstrumentId -> Account -> Script ()
+openAccount registry instrumentId account =
+  submit registry.admin =<< opening registry instrumentId (Some account)
+
+-- | The registry's command to open an account or, for `None`, to set up the
+-- instrument itself.
+opening : Registry -> InstrumentId -> Optional Account -> Script (Commands ())
+opening registry instrumentId account = do
+  let instrument = instrumentId.id
+  unusedIdsCid <- unusedIdsFor registry IdKind_Guard (show (instrument, account))
+  pure $ void $ exerciseCmd registry.tokenRulesCid TokenRules_CreateGuard with ..
+
+
+-- Ordinary operations
+----------------------
+
+-- | The registry's own command to issue a holding, possibly with a lock for a
+-- purpose outside the CIP.
+issuance
+  : Registry -> InstrumentId -> Account -> Decimal -> Optional Lock
+  -> Script (Commands [ContractId Holding])
+issuance registry instrumentId account amount lock = do
+  guardCids <- guardsFor registry instrumentId [None, Some account]
+  pure $ (.holdingCids) <$> exerciseCmd registry.tokenRulesCid TokenRules_Mint with ..
+
+-- | What an owner needs for a transfer.
+transferAccess : Registry -> Transfer -> Script (Access TransferFactory)
+transferAccess registry transfer = do
+  guardCids <- guardsFor registry transfer.instrumentId
+    [None, Some transfer.sender, Some transfer.receiver]
+  let supplied = SuppliedContracts with guardCids; commandIdsCid = None; caseIdsCid = None
+  disclosures <- (++)
+    <$> disclosuresOf registry [registry.tokenRulesCid]
+    <*> disclosuresOf registry guardCids
+  pure Access with
+    factoryCid = toInterfaceContractId registry.tokenRulesCid
+    extraArgs = ExtraArgs with context = toContext supplied; meta = emptyMetadata
+    disclosures
+
+-- | All that the contracts state which the registry supplies about the
+-- accounts of a transfer. The parties of the sending account can read it.
+shownWithTransfer : Registry -> Transfer -> Script [Text]
+shownWithTransfer registry transfer = do
+  access <- transferAccess registry transfer
+  guards <- mapA (queryContractId registry.admin) (fromContext access.extraArgs.context).guardCids
+  pure (map show (sortOn (\found -> show found.account) (catOptionals guards)))
+
+-- | The parties besides its actors to which the registry shows a transfer.
+observersOfTransfer : Registry -> Transfer -> Script [Party]
+observersOfTransfer registry transfer = do
+  Some rules <- queryContractId registry.admin registry.tokenRulesCid
+  access <- transferAccess registry transfer
+  pure $ transferFactory_transferExtraObservers (toInterface @TransferFactory rules)
+    TransferFactory_Transfer with transfer; actors = []; extraArgs = access.extraArgs
+
+-- | The same transfer with other contracts than the registry supplies, as the
+-- party that submits it could choose them: without one of them, and with one
+-- that the party signs itself in place of the registry's for its account.
+transferAccessWithOtherContracts : Registry -> Party -> Transfer -> Script [Access TransferFactory]
+transferAccessWithOtherContracts registry submitter transfer = do
+  access <- transferAccess registry transfer
+  let supplied = fromContext access.extraArgs.context
+      bringing guardCids = access with
+        extraArgs = access.extraArgs with context = toContext (supplied with guardCids)
+  own <- submit submitter $ createCmd Guard with
+    instrumentId = transfer.instrumentId with admin = submitter
+    account = Some transfer.sender
+    restraints = []
+    bars = []
+    takenFrom = None
+  [replaced] <- guardsFor registry transfer.instrumentId [Some transfer.sender]
+  pure $
+    bringing (own :: filter (/= replaced) supplied.guardCids) ::
+    [bringing (filter (/= leftOut) supplied.guardCids) | leftOut <- supplied.guardCids]
+
+
+-- Commands
+-----------
+
+-- | What actors need to have a command applied at once.
+commandAccess
+  : Registry -> RegulatoryCommand -> [ContractId Holding] -> Script (Access RegulatoryActionFactory)
+commandAccess registry command inputHoldingCids = do
+  let effectCids = case command of
+        RC_Action action -> optionalToList action.continues ++ action.overrides
+        RC_Reversal reversal -> [reversal.effectCid]
+      endedCid = case command of
+        RC_Action action -> action.continues
+        RC_Reversal reversal -> Some reversal.effectCid
+  ended <- case endedCid of
+    Some cid -> queryInterfaceContractId registry.admin cid
+    None -> pure None
+  accountsOfEffect <- case ended of
+    Some effect -> do
+      returnedTo <- accountsBehind registry effect.instrumentId (accountInScope effect.scope)
+      pure (returnedTo ++ map Some (optionalToList effect.custody))
+    None -> pure []
+  let (instrumentId, accountsOfCommand, commandId) = case command of
+        RC_Action action ->
+          ( Some action.instrumentId
+          , [accountInScope action.scope] ++ map Some (optionalToList action.destination)
+          , action.commandId )
+        RC_Reversal reversal -> (fmap (.instrumentId) ended, [], reversal.commandId)
+  guardCids <- case instrumentId of
+    Some known -> guardsFor registry known (accountsOfEffect ++ accountsOfCommand)
+    None -> pure []
+  commandIdsCid <- Some <$> unusedIdsFor registry IdKind_Command commandId
+  caseIdsCid <- case command of
+    RC_Action action -> Some <$> unusedIdsFor registry IdKind_Case action.caseId
+    RC_Reversal _ -> pure None
+  disclosures <- concat <$> sequence
+    [ disclosuresOf registry [registry.enforcementRulesCid]
+    , disclosuresOf registry guardCids
+    , disclosuresOf registry (catOptionals [commandIdsCid, caseIdsCid])
+    , disclosuresOf registry (map (fromInterfaceContractId @RegistryHolding) inputHoldingCids)
+    , disclosuresOf registry (map (fromInterfaceContractId @RegistryEffect) effectCids) ]
+  pure Access with
+    factoryCid = toInterfaceContractId registry.enforcementRulesCid
+    extraArgs = ExtraArgs with
+      context = toContext SuppliedContracts with ..
+      meta = emptyMetadata
+    disclosures
+  where
+    accountInScope scope = case scope of
+      Scope_Account account -> Some account
+      Scope_Instrument -> None
+
+-- | An account and, if it is a custody account, those from which its holdings
+-- were taken before. A RELEASE can return holdings to any of them.
+accountsBehind : Registry -> InstrumentId -> Optional Account -> Script [Optional Account]
+accountsBehind registry instrumentId account = do
+  found <- queryFilter @Guard registry.admin $ \guarded ->
+    guarded.instrumentId == instrumentId && guarded.account == account
+  case found of
+    [(_, guarded)] | Some origin <- guarded.takenFrom ->
+      (account ::) <$> accountsBehind registry instrumentId (Some origin)
+    _ -> pure [account]
+
+-- | The access to the same command without one of the contracts that the
+-- registry supplies, and the violation that this is.
+accessWithoutAContract
+  : Registry -> RegulatoryCommand -> [ContractId Holding] -> Script [(Violation, Access RegulatoryActionFactory)]
+accessWithoutAContract registry command inputHoldingCids = do
+  access <- commandAccess registry command inputHoldingCids
+  let supplied = fromContext access.extraArgs.context
+      bringing changed = access with
+        extraArgs = access.extraArgs with context = toContext changed
+  pure $
+    (MissingRecord, bringing (supplied with commandIdsCid = None)) ::
+    (MissingRecord, bringing (supplied with caseIdsCid = None)) ::
+    [(MissingGuard, bringing (supplied with guardCids = filter (/= leftOut) supplied.guardCids))
+    | leftOut <- supplied.guardCids]
+
+-- | The access to the same command with each other record of unused ids that
+-- an actor could bring in place of the right one, among them a record that it
+-- signs itself, and the violation that this is.
+accessWithOtherRecords
+  : Registry -> Party -> RegulatoryCommand -> Script [(Violation, Access RegulatoryActionFactory)]
+accessWithOtherRecords registry actor command = do
+  access <- commandAccess registry command []
+  let supplied = fromContext access.extraArgs.context
+      bring violation cid = do
+        disclosures <- disclosuresOf registry [cid]
+        pure (violation, access with
+          extraArgs = access.extraArgs with
+            context = toContext (supplied with commandIdsCid = Some cid)
+          disclosures = access.disclosures ++ disclosures)
+  records <- queryFilter @UnusedIds registry.admin (\record -> record.kind /= IdKind_Case)
+  own <- submit actor $ createCmd UnusedIds with
+    admin = actor; kind = IdKind_Command; above = ""; below = None
+  foreign <- bring ForeignRecord own
+  others <- mapA (\(cid, record) ->
+      bring (if record.kind == IdKind_Command then ReusedId else ForeignRecord) cid)
+    (filter (\(cid, _) -> Some cid /= supplied.commandIdsCid) records)
+  pure (foreign :: others)
+
+-- | An effect that a party signs in place of the registry, with the statement
+-- of an effect of the registry.
+forgedEffect : Party -> RegulatoryEffectView -> Script (ContractId RegulatoryEffect)
+forgedEffect forger effect = toInterfaceContractId <$> submit forger do
+  createCmd RegistryEffect with
+    statement = effect with admin = forger; instrumentId.admin = forger; restrained = 0.0 <$ effect.amount
+    watchers = []
+
+-- | What actors need to leave a command to the registry, or to read its factory.
+pendingAccess : Registry -> Script (Access RegulatoryActionFactory)
+pendingAccess registry = do
+  disclosures <- disclosuresOf registry [registry.enforcementRulesCid]
+  pure Access with
+    factoryCid = toInterfaceContractId registry.enforcementRulesCid
+    extraArgs = ExtraArgs with context = emptyChoiceContext; meta = emptyMetadata
+    disclosures
+
+-- | The registry's command to complete a pending instruction. `current` is
+-- the instruction's command with the current contracts of the effects it names.
+completion
+  : Registry -> ContractId RegulatoryInstruction -> RegulatoryCommand -> [ContractId Holding]
+  -> Script (Commands RegulatoryActionResult)
+completion registry instructionCid current inputHoldingCids = do
+  access <- commandAccess registry current inputHoldingCids
+  let pendingCid = fromInterfaceContractId @PendingInstruction instructionCid
+  pure $ exerciseCmd pendingCid PendingInstruction_Complete with
+    rulesCid = registry.enforcementRulesCid
+    effectCids = case current of
+      RC_Action action -> optionalToList action.continues ++ action.overrides
+      RC_Reversal reversal -> [reversal.effectCid]
+    inputHoldingCids
+    extraArgs = access.extraArgs
+
+-- | The registry's command to complete a pending instruction under the rules
+-- of another registry, and the disclosure of these rules.
+completionUnderRulesOf
+  : Registry -> Registry -> ContractId RegulatoryInstruction -> RegulatoryCommand
+  -> [ContractId Holding] -> Script (SubmitOptions, Commands RegulatoryActionResult)
+completionUnderRulesOf other registry instructionCid current inputHoldingCids = do
+  disclosures <- disclosuresOf other [other.enforcementRulesCid]
+  commands <- completion (registry with enforcementRulesCid = other.enforcementRulesCid)
+    instructionCid current inputHoldingCids
+  pure (discloseMany disclosures, commands)
+
+-- | The registry's command to reject a pending instruction.
+rejection : ContractId RegulatoryInstruction -> Commands ()
+rejection instructionCid = void $
+  exerciseCmd (fromInterfaceContractId @PendingInstruction instructionCid) PendingInstruction_Reject with
+    reason = "the order was withdrawn"
+
+-- | A party's command to withdraw a pending instruction.
+withdrawal : Party -> ContractId RegulatoryInstruction -> Commands ()
+withdrawal actor instructionCid = void $
+  exerciseCmd (fromInterfaceContractId @PendingInstruction instructionCid) PendingInstruction_Withdraw with
+    actor
+
+
+-- Receipts and notice
+----------------------
+
+-- | The contracts on which the registry records receipts and holding changes.
+receiptLogOf : Registry -> ContractId RegulatoryReceiptLog
+receiptLogOf registry = toInterfaceContractId registry.enforcementRulesCid
+
+eventLogOf : Registry -> ContractId EventLog
+eventLogOf registry = toInterfaceContractId registry.enforcementRulesCid
+
+-- | The metadata by which a command tells the registry that its order forbids
+-- notice to the holder, which the CIP leaves to each registry (section 8).
+noticeWithheld : Metadata
+noticeWithheld = Metadata with values = TextMap.fromList [(withholdNoticeKey, "true")]
+
+-- | Whether the metadata of a command says so.
+withholdsNotice : Metadata -> Bool
+withholdsNotice meta = TextMap.lookup withholdNoticeKey meta.values == Some "true"
+
+
+-- Upkeep
+---------
+
+-- | The registry's command to mark holdings that a FREEZE restrains without a mark.
+marking
+  : Registry -> InstrumentId -> Account -> [ContractId Holding] -> Script (Commands [ContractId Holding])
+marking registry instrumentId account holdingCids = do
+  [guardCid] <- guardsFor registry instrumentId [Some account]
+  pure $ (.holdingCids) <$> exerciseCmd registry.tokenRulesCid TokenRules_MarkHoldings with ..
+
+-- | The registry's command to merge holdings that carry the same marks.
+merging
+  : Registry -> InstrumentId -> Account -> [ContractId Holding] -> Script (Commands (ContractId Holding))
+merging registry instrumentId account holdingCids = do
+  [guardCid] <- guardsFor registry instrumentId [Some account]
+  pure $ (.holdingCid) <$> exerciseCmd registry.tokenRulesCid TokenRules_MergeHoldings with ..
+
+-- | The registry's command to recreate an effect whose view trails.
+refreshing : Registry -> ContractId RegulatoryEffect -> Script (Commands (ContractId RegulatoryEffect))
+refreshing registry effectCid = do
+  Some effect <- queryInterfaceContractId registry.admin effectCid
+  let account = case (effect.custody, effect.scope) of
+        (Some custody, _) -> Some custody
+        (None, Scope_Account inScope) -> Some inScope
+        (None, Scope_Instrument) -> None
+  [guardCid] <- guardsFor registry effect.instrumentId [account]
+  pure $ (.effectCid) <$> exerciseCmd registry.enforcementRulesCid EnforcementRules_RefreshEffect with ..
+
+
+-- Lookups in the registry's own contracts
+------------------------------------------
+
+-- | The holding that a contract of a transaction is, if it is one.
+asHolding : Created -> Optional (ContractId Holding, HoldingView)
+asHolding created = do
+  holdingCid <- fromAnyContractId @RegistryHolding created.contractId
+  holding <- fromAnyTemplate @RegistryHolding created.argument
+  Some (toInterfaceContractId holdingCid, view (toInterface @Holding holding))
+
+-- | The guards of accounts, or of the instrument for `None`, as far as they exist.
+guardsFor : Registry -> InstrumentId -> [Optional Account] -> Script [ContractId Guard]
+guardsFor registry instrumentId accounts = do
+  found <- queryFilter @Guard registry.admin $ \guard ->
+    guard.instrumentId == instrumentId && guard.account `elem` dedup accounts
+  pure (map fst found)
+
+-- | The record of unused ids that covers an id. For an id that was used
+-- before there is none, and the nearest record is returned.
+unusedIdsFor : Registry -> IdKind -> Text -> Script (ContractId UnusedIds)
+unusedIdsFor registry kind id = do
+  records <- queryFilter @UnusedIds registry.admin $ \record ->
+    record.kind == kind && record.above <= sha256 id
+  case reverse (sortOn (\(_, record) -> record.above) records) of
+    (cid, _) :: _ -> pure cid
+    [] -> fail "the registry keeps no record of unused ids"
+
+-- | Disclosures of contracts, as far as they are active.
+disclosuresOf : Template t => Registry -> [ContractId t] -> Script [Disclosure]
+disclosuresOf registry cids = catOptionals <$> mapA (queryDisclosure registry.admin) cids
+
+
+-- Rejections
+-------------
+
+-- | The words by which a rejection for a violation can be told from others.
+-- One of them has to be in the rejection.
+complaints : Violation -> [Text]
+complaints violation = complaint violation :: case violation of
+    MissingContract -> [notFound]
+    UndisclosedContract -> [notFound]
+    _ -> []
+  where
+    -- A Canton participant uses the same words for both.
+    notFound = "Could not find contract with ID"
+
+-- | The words of the registry, and those of the ledger as `dpm test` reports
+-- them: for contracts that are not active or not visible, and for controllers.
+complaint : Violation -> Text
+complaint violation = case violation of
+  MalformedCommandId -> "the commandId is empty, has more than 200 characters, or contains a comma"
+  MalformedCaseId -> "the caseId has more than 200 characters"
+  MalformedProvenance -> "the provenance is not an algorithm prefix and a hex digest"
+  DeadlinePassed -> "the deadline of the command has passed"
+  ForeignInstrument -> "the registry does not administer the instrument"
+  InvalidSubject -> "the account in scope has no owner, or the action does not apply to an instrument"
+  InvalidAmount -> "the amount is missing, not positive, or not allowed for the command"
+  MisplacedCustodian -> "a custodian is named for an action other than SEIZE, or missing for SEIZE"
+  HolderAsCustodian -> "the custodian is the owner of the account in scope"
+  MisplacedDestination -> "a destination is named for an action that credits none, or missing for one that does"
+  InvalidDestination -> "the action does not credit such a destination"
+  MisplacedRestriction -> "a restriction is named for an action other than RESTRICT, or missing for RESTRICT"
+  EmptyRestriction -> "the restriction bars nothing"
+  MisplacedOverrides -> "an action that moves no holding overrides an effect"
+  OwnEffectOverridden -> "the command overrides the effect that it continues"
+  UncoveredInstrument -> "these rules do not cover the instrument"
+  UnsupportedAction -> "the registry does not support the action"
+  UnacceptedActor -> "the registry does not accept an actor for the action under this authority"
+  AbsentAuthority -> "the authority's party is not among the actors"
+  ForeignAuthorityParty -> "the party named as the authority's is not the authority's own"
+  UnentitledAuthority -> "the effect was ordered by an authority that the one named does not supersede"
+  ReusedId -> "the id was used before"
+  ForeignRecord -> "the record of unused ids is not one of this registry for this kind of id"
+  ForeignEffect -> "the effect is not one of this registry"
+  InputsWithoutContext -> "input holdings are named without the context that the registry supplies with them"
+  MissingGuard -> "no guard was supplied for"
+  MissingRecord -> "no record of unused ids was supplied for"
+  StaleEffects -> "the effects supplied are not those that the command names"
+  ForeignRules -> "the rules are not those of the registry that the instruction names"
+  ForeignWithdrawal -> "the party is not an actor of the instruction"
+  UnlistedTransition -> "the case does not accept the command in its current state"
+  ForeignCaseId -> "the caseId is not that of the effect that the command continues"
+  ForeignSubject -> "the subject is not that of the effect that the command continues"
+  IncompleteInputs -> "the input holdings are not all that the effect restrains"
+  UnrelatedInput -> "an input holding is not restrained by the effect that the command ends"
+  UnverifiableInputs -> "only the registry can tell that the input holdings are all that the FREEZE restrains"
+  UnverifiableOutstandingPart ->
+    "only the registry can tell that the account holds nothing else for the outstanding part of a FREEZE"
+  NothingRestrained -> "the effect that the command continues restrains no holding"
+  UncoveredAmount -> "the input holdings total less than the amount"
+  WrongOverrides ->
+    "the overrides are not exactly the effects of other cases that restrain what the command moves"
+  UnauthorizedTransfer -> "the owner of the sending account is not among the actors"
+  ForeignHolding -> "an input holding is not in the account"
+  HoldingOfAnotherInstrument -> "an input holding is not of the instrument"
+  RestrainedHolding -> "an effect in force restrains an input holding"
+  LockedHolding -> "an input holding is locked"
+  OtherLockNamed -> "a FREEZE cannot name a holding that carries another lock"
+  UnmarkedInput -> "an input holding does not carry the effect's mark"
+  IncompleteMarkedInputs -> "the input holdings are not all that carry the effect's mark"
+  UnexpectedInputs -> "the command changes no holding and takes no input holdings"
+  SendingBarred -> "an effect in force bars sending"
+  ReceivingBarred -> "an effect in force bars receiving"
+  CustodyAccountCredited -> "a custody account receives holdings only through commands"
+  InvalidTransferAmount -> "the amount is not positive"
+  UnrequestedTransfer -> "Ledger time is strictly before deadline 'transfer.requestedAt'"
+  ExpiredTransfer -> "Ledger time is at or past deadline 'transfer.executeBefore'"
+  ForeignTransferActor -> "an actor is not a party of the sending account"
+  RelativeLock -> "the lock has a relative deadline"
+  EndlessLock -> "the lock has no deadline"
+  LockUnderAFreeze -> "a holding that a FREEZE restrains on arrival has no room for another lock"
+  CustodyAccountOpened -> "only a SEIZE sets up a custody account"
+  LockedHoldingMarked -> "a holding carries another lock"
+  NothingToMark -> "a holding already carries the marks of the effects that restrain it, and no others"
+  UnlikeHoldings -> "the holdings are not several that carry the same marks"
+  ForeignReport -> "the event is not reported by the registry"
+  ForeignRecording -> "the receipt is not recorded by the registry"
+  MissingContract -> "NotActive"
+  UndisclosedContract -> "NotVisible"
+  NoActor -> "has no controllers"
+  AbsentController -> "requires authorizers"

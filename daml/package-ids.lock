@@ -1,0 +1,9 @@
+# Copyright (c) 2026 Oraclizer Labs, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+# The ids of the packages that this repository builds: one line for each name
+# and version. scripts/build-and-test.sh compares them with what it builds. The
+# lines of a released version do not change.
+splice-api-token-regulatory-v1 0.1.0 9750007888c47424891d1c36dae2aeccc086e4055326743bea0332a0ccc6e759
+rcp-actions-registry 0.1.0 3130fbcdf46016318177d43af36f288088f34975f43f0cb2616ae8d59a8e6c1b
+rcp-actions-conformance 0.1.0 3f55b72afea2f2d47234b71171b7c53785db9919058d5899114cc325fe4fcbb0

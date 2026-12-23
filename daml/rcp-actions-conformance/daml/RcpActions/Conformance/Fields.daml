@@ -1,0 +1,239 @@
+-- Copyright (c) 2026 Oraclizer Labs, Inc.
+-- SPDX-License-Identifier: Apache-2.0
+
+-- | The fields of a command (section 4).
+--
+-- A test of a rejection also applies the same command, or one like it, with
+-- the field put right, which shows that nothing else stood in its way.
+module RcpActions.Conformance.Fields where
+
+import DA.Assert ((===))
+import DA.Foldable (forA_)
+import DA.Optional (isSome)
+import DA.Text qualified as T
+import DA.Time (addRelTime, hours, minutes)
+import Daml.Script
+
+import Splice.Api.Token.HoldingV2
+import Splice.Api.Token.Regulatory.V1
+
+import RcpActions.Conformance.Harness
+import RcpActions.Conformance.Scenario
+import RcpActions.Conformance.Violation
+
+
+-- | A `commandId` has at most 200 characters and no comma, since the mark on a
+-- holding separates commandIds by commas. An empty one could not be told from
+-- an empty list there.
+test_commandIdHasAtMost200CharactersAndNoComma : Script ()
+test_commandIdHasAtMost200CharactersAndNoComma = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+      longest = T.implode (replicate 200 "x")
+  held <- mint s alice 10.0
+  forA_ [longest <> "x", "a,b", ""] $ \commandId ->
+    rejects s MalformedCommandId [s.court]
+      ((freezeOf s "A" alice (Some 10.0)) with commandId) held
+  byCourt s ((freezeOf s "A" alice (Some 10.0)) with commandId = longest) held
+  freeze <- effectOf s longest
+  marked <- holdingsMarked s alice longest
+  forA_ [longest <> "x", "a,b", ""] $ \commandId ->
+    rejects s MalformedCommandId [s.court] (reversalOf s RR_Unfreeze commandId freeze) marked
+  -- The id of a custody account has room for the longest commandId.
+  let seize = (continuing freeze (seizeOf s "B" alice 10.0)) with commandId = T.replace "xx" "yy" longest
+  byCourt s seize marked
+  pure ()
+
+-- | A `caseId` has at most 200 characters.
+test_caseIdHasAtMost200Characters : Script ()
+test_caseIdHasAtMost200Characters = do
+  s <- setUp allActions
+  let command = freezeOf s "A" (accountOf s.alice) None
+      longest = T.implode (replicate 200 "x")
+  rejects s MalformedCaseId [s.court] (command with caseId = longest <> "x") []
+  byCourt s (command with caseId = longest) []
+  pure ()
+
+-- | The registry applies commands on its own instruments only, and a factory
+-- on those that it covers.
+test_instrumentIsOneOfTheRegistry : Script ()
+test_instrumentIsOneOfTheRegistry = do
+  s <- setUp allActions
+  let command = freezeOf s "A" (accountOf s.alice) None
+  rejects s ForeignInstrument [s.court] (command with instrumentId.admin = s.stranger) []
+  rejects s UncoveredInstrument [s.court] (command with instrumentId.id = "OTHER") []
+  byCourt s command []
+  pure ()
+
+-- | The subject is a regular account. Only FREEZE and RESTRICT apply to an
+-- instrument as a whole.
+test_scopeIsARegularAccountOrForTwoActionsTheInstrument : Script ()
+test_scopeIsARegularAccountOrForTwoActionsTheInstrument = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+      special = Account with owner = None; provider = None; id = "cip-112/mint"
+  rejects s InvalidSubject [s.court] (freezeOf s "A" special None) []
+  rejects s InvalidSubject [s.court] (seizeOf s "A" special 1.0) []
+  forA_ [seizeOf s "seize" alice 1.0, disposalOf s RA_Confiscate "confiscate" alice 1.0
+        , disposalOf s RA_Liquidate "liquidate" alice 1.0
+        , disposalOf s RA_Recover "recover" alice 1.0] $ \command -> do
+    held <- mint s alice 1.0
+    rejects s InvalidSubject [s.court] (instrumentWide command) held
+    byCourt s command held
+  byCourt s (instrumentWide (freezeOf s "B" alice None)) []
+  byCourt s (instrumentWide (restrictOf s "C" alice barBoth)) []
+  pure ()
+
+-- | A FREEZE of an account states a positive amount or none. Commands that
+-- move holdings state a positive amount, unless they continue a FREEZE or a
+-- custody. A RESTRICT and a FREEZE of the instrument state none.
+test_amountSuitsTheCommand : Script ()
+test_amountSuitsTheCommand = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+      refused command inputs = rejects s InvalidAmount [s.court] command inputs
+  held <- mint s alice 50.0
+  forA_ [Some 0.0, Some (-1.0)] $ \amount -> refused (freezeOf s "A" alice amount) held
+  forA_ [ seizeOf s "A" alice 1.0, disposalOf s RA_Confiscate "A" alice 1.0
+        , disposalOf s RA_Liquidate "A" alice 1.0, disposalOf s RA_Recover "A" alice 1.0 ] $ \command ->
+    forA_ [None, Some 0.0, Some (-1.0)] $ \amount -> refused (command with amount) held
+  refused ((restrictOf s "A" alice barSending) with amount = Some 1.0) []
+  refused (instrumentWide (freezeOf s "A" alice (Some 1.0))) []
+
+  -- Continuing a FREEZE or a custody, the command states no amount.
+  byCourt s (freezeOf s "A" alice (Some 20.0)) held
+  freeze <- effectOf s "A"
+  marked <- holdingsMarked s alice "A"
+  let seize = continuing freeze (seizeOf s "B" alice 20.0)
+  refused (seize with amount = Some 20.0) marked
+  byCourt s seize marked
+  custody <- effectOf s "B"
+  inCustody <- holdingsMarked s (custodyAccountOf s alice "B") "B"
+  let confiscate = continuing custody (disposalOf s RA_Confiscate "C" alice 20.0)
+  refused (confiscate with amount = Some 20.0) inCustody
+  byCourt s confiscate inCustody
+
+  -- Continuing a RESTRICT, a CONFISCATE states its amount.
+  byCourt s (restrictOf s "D" alice barSending) []
+  restriction <- effectOf s "D"
+  rest <- map fst <$> holdingsOf s alice
+  let confiscate = continuing restriction (disposalOf s RA_Confiscate "E" alice 5.0)
+  refused (confiscate with amount = None) rest
+  applied <- byCourt s confiscate rest
+  (applied.receipt.amount, applied.receipt.restrained) === (Some 5.0, None)
+
+-- | Each disposition from custody moves every custody holding, so none of them
+-- states an amount.
+test_dispositionFromCustodyStatesNoAmount : Script ()
+test_dispositionFromCustodyStatesNoAmount = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+  byCourt s (seizeOf s "A" alice 20.0) =<< mint s alice 20.0
+  custody <- effectOf s "A"
+  inCustody <- holdingsMarked s (custodyAccountOf s alice "A") "A"
+  forA_ [RA_Confiscate, RA_Liquidate, RA_Recover] $ \action ->
+    rejects s InvalidAmount [s.court]
+      ((continuing custody (disposalOf s action "B" alice 5.0)) with amount = Some 5.0) inCustody
+  byCourt s (continuing custody (disposalOf s RA_Confiscate "B" alice 5.0)) inCustody
+  pure ()
+
+-- | A command uses up its input holdings, so it conflicts with any other use of
+-- them: what a transfer or another command has used cannot be named again.
+test_commandConflictsWithAnotherUseOfItsInputs : Script ()
+test_commandConflictsWithAnotherUseOfItsInputs = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+  transferred <- mint s alice 10.0
+  marked <- mint s alice 10.0
+  transferFrom s alice (accountOf s.bob) 10.0 transferred
+  byCourt s (freezeOf s "A" alice (Some 5.0)) marked
+  forA_ [transferred, marked] $ \used -> do
+    rejects s MissingContract [s.court] (seizeOf s "B" alice 5.0) used
+    rejectsTransfer s MissingContract alice (accountOf s.bob) 5.0 used
+  byCourt s (seizeOf s "B" alice 5.0) =<< holdingsUnmarked s alice
+  pure ()
+
+-- | SEIZE names a custodian, the three dispositions name a destination, and
+-- RESTRICT names what it bars. No other action names them.
+test_fieldsAreNamedForTheActionsTheyBelongTo : Script ()
+test_fieldsAreNamedForTheActionsTheyBelongTo = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+      commands =
+        [ freezeOf s "A" alice (Some 1.0), restrictOf s "A" alice barSending, seizeOf s "A" alice 1.0
+        , disposalOf s RA_Confiscate "A" alice 1.0, disposalOf s RA_Liquidate "A" alice 1.0
+        , disposalOf s RA_Recover "A" alice 1.0 ]
+      toggle present value = if isSome present then None else Some value
+      refused violation command = rejects s violation [s.court] command []
+  forA_ commands $ \command -> do
+    refused MisplacedCustodian (command with custodian = toggle command.custodian s.custodian)
+    refused MisplacedDestination
+      (command with destination = toggle command.destination (accountOf s.bob))
+    refused MisplacedRestriction (command with restriction = toggle command.restriction barSending)
+  refused EmptyRestriction (restrictOf s "A" alice (Restriction with send = False; receive = False))
+  -- With the fields as they belong, each of the actions is applied.
+  forA_ commands $ \command -> do
+    let name = show command.action
+    held <- if command.action == RA_Restrict then pure [] else mint s alice 1.0
+    byCourt s (command with commandId = name; caseId = name) held
+
+-- | The holder of the subject account is not the custodian of its own holdings:
+-- a SEIZE takes them into the custody of an authority or its custodian
+-- (section 2).
+test_holderIsNotItsOwnCustodian : Script ()
+test_holderIsNotItsOwnCustodian = do
+  s <- setUp allActions
+  let command = seizeOf s "A" (accountOf s.alice) 10.0
+  held <- mint s (accountOf s.alice) 10.0
+  rejects s HolderAsCustodian [s.court] (command with custodian = Some s.alice) held
+  byCourt s command held
+  pure ()
+
+-- | The provenance is an algorithm prefix and a hex digest, and the reference
+-- registry rejects any other form. It passes the provenance on in the receipt
+-- and asserts nothing about it.
+test_provenanceIsAPrefixedHexDigest : Script ()
+test_provenanceIsAPrefixedHexDigest = do
+  s <- setUp allActions
+  let command = freezeOf s "A" (accountOf s.alice) None
+      digest = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+  forA_ ["order-1", digest, "sha256:", ":" <> digest, "sha256:xyz", "sha256:" <> digest <> ":0"] $ \malformed ->
+    rejects s MalformedProvenance [s.court] (command with provenance = Some malformed) []
+  applied <- byCourt s (command with provenance = Some ("sha256:" <> digest)) []
+  applied.receipt.provenance === Some ("sha256:" <> digest)
+
+-- | The registry rejects a command at its deadline and after it.
+test_commandIsRejectedAtItsDeadline : Script ()
+test_commandIsRejectedAtItsDeadline = do
+  s <- setUp allActions
+  now <- getTime
+  let deadline = now `addRelTime` hours 1
+      command = (freezeOf s "A" (accountOf s.alice) None) with executeBefore = Some deadline
+      late = (freezeOf s "B" (accountOf s.bob) None) with executeBefore = Some deadline
+  passTime (minutes 59)
+  byCourt s command []
+  freeze <- effectOf s "A"
+  let undo = (reversalOf s RR_Unfreeze "undo-A" freeze) with executeBefore = Some deadline
+  passTime (minutes 1)
+  rejects s DeadlinePassed [s.court] late []
+  rejects s DeadlinePassed [s.court] undo []
+  passTime (minutes 1)
+  rejects s DeadlinePassed [s.court] late []
+  byCourtWithRegistry s (undo with executeBefore = None) []
+  pure ()
+
+-- | A command that fails changes nothing: its ids can still be used and its
+-- input holdings are still there.
+test_failedCommandChangesNothing : Script ()
+test_failedCommandChangesNothing = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+      command = seizeOf s "A" alice 60.0
+  held <- mint s alice 50.0
+  before <- holdingsOfRegistry s
+  rejects s UncoveredAmount [s.court] command held
+  holdingsOfRegistry s `yields` before
+  commandsInForce s `yields` []
+  more <- mint s alice 10.0
+  byCourt s command (held ++ more)
+  pure ()

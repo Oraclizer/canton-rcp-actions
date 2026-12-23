@@ -1,0 +1,64 @@
+cff-version: 1.2.0
+message: "If you reference this implementation, cite this repository and the exact commit or tag."
+title: "Canton RCP Actions: Regulatory Compliance Protocol actions on Canton Network Token Standard V2"
+type: software
+authors:
+  - family-names: "Kim"
+    given-names: "Jinwook"
+    orcid: "https://orcid.org/0009-0004-4993-8005"
+version: "0.1.0-draft.1"
+date-released: "2026-12-23"
+license: Apache-2.0
+repository-code: "https://github.com/Oraclizer/canton-rcp-actions"
+url: "https://github.com/Oraclizer/canton-rcp-actions"
+keywords:
+  - Canton Network
+  - Daml
+  - token standard
+  - regulatory actions
+  - security tokens
+  - real-world assets
+  - tokenization
+abstract: >-
+  A Daml reference implementation of the six Regulatory Compliance Protocol
+  actions (FREEZE, SEIZE, CONFISCATE, LIQUIDATE, RESTRICT, RECOVER) on
+  Canton Network Token Standard V2: the interface package of a draft proposal,
+  a reference registry and a conformance suite. The code is unaudited and not
+  for production; cite the exact commit.
+references:
+  - type: standard
+    title: "ERC-8319: Regulatory Compliance Protocol"
+    authors:
+      - family-names: "Kim"
+        given-names: "Jinwook"
+      - family-names: "Viglione"
+        given-names: "Rob"
+      - family-names: "Spuller"
+        given-names: "Dan"
+    year: 2026
+    url: "https://eips.ethereum.org/EIPS/eip-8319"
+  - type: article
+    title: "A Regulatory Compliance Protocol for Asset Interoperability Between Traditional and Decentralized Finance in Tokenized Capital Markets"
+    authors:
+      - family-names: "Kim"
+        given-names: "Jinwook"
+      - family-names: "Hong"
+        given-names: "Jonghun"
+    year: 2026
+    doi: "10.48550/arXiv.2603.29278"
+  - type: article
+    title: "The Cross-Domain State Preservation Functor: A Mechanized Theory of Regulatory State Synchronization in Isabelle/HOL"
+    authors:
+      - family-names: "Kim"
+        given-names: "Jinwook"
+        orcid: "https://orcid.org/0009-0004-4993-8005"
+    year: 2026
+    doi: "10.48550/arXiv.2604.03844"
+  - type: article
+    title: "Mechanizing Typed Regulatory Actions for Security Tokens: Semantics, Falsification, and Bounded EVM Evidence"
+    authors:
+      - family-names: "Kim"
+        given-names: "Jinwook"
+        orcid: "https://orcid.org/0009-0004-4993-8005"
+    year: 2026
+    doi: "10.48550/arXiv.2608.29134"

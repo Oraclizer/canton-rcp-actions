@@ -1,0 +1,271 @@
+-- Copyright (c) 2026 Oraclizer Labs, Inc.
+-- SPDX-License-Identifier: Apache-2.0
+
+-- | Transfers and the registry's own operations.
+--
+-- The first part covers what the token standard asks of a transfer. The
+-- second part covers what keeps the guards and the marks of the reference
+-- registry sound, on which the enforcement of the effects in force rests
+-- (section 7). The third part covers wallets that know only CIP-0056.
+module RcpActions.Conformance.OrdinaryOperations where
+
+import DA.Assert ((===))
+import DA.Foldable (forA_)
+import DA.List (sort, sortOn)
+import DA.Optional (mapOptional)
+import DA.TextMap qualified as TextMap
+import DA.Time (addRelTime, days, hours, minutes)
+import Daml.Script
+
+import Splice.Api.Token.HoldingV1 qualified as V1
+import Splice.Api.Token.HoldingV2
+import Splice.Api.Token.Regulatory.V1
+import Splice.Api.Token.TransferInstructionV2
+
+import RcpActions.Conformance.Harness
+import RcpActions.Conformance.RegistryUnderTest
+import RcpActions.Conformance.Scenario
+import RcpActions.Conformance.Violation
+
+
+-- Transfers
+------------
+
+-- | The owner of an account transfers from it in one step and keeps the change.
+test_transferIsCompletedInOneStep : Script ()
+test_transferIsCompletedInOneStep = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+      bob = accountOf s.bob
+  one <- mint s alice 30.0
+  two <- mint s alice 30.0
+  result <- transferFrom s alice bob 40.0 (one ++ two)
+  length result.senderChangeCids === 1
+  contentsOf s alice `yields` [(20.0, [])]
+  contentsOf s bob `yields` [(40.0, [])]
+  -- A transfer to oneself merges and splits holdings.
+  more <- mint s alice 30.0
+  transferFrom s alice alice 45.0 (result.senderChangeCids ++ more)
+  contentsOf s alice `yields` [(45.0, []), (5.0, [])]
+
+-- | The transfer factory can be read by a party to whom it is disclosed.
+test_transferFactoryIsReadableOnDisclosure : Script ()
+test_transferFactoryIsReadableOnDisclosure = do
+  s <- setUp allActions
+  access <- transferAccess s.registry =<< transferOf s (accountOf s.alice) (accountOf s.bob) 1.0 []
+  let fetchIt = exerciseCmd access.factoryCid TransferFactory_PublicFetch with actors = [s.alice]
+  mustFail UndisclosedContract (actAs s.alice) fetchIt
+  view <- submit (actAs s.alice <> discloseMany access.disclosures) fetchIt
+  view.admin === s.registry.admin
+
+-- | Nobody but the parties of the sending account takes part in a transfer, and
+-- its owner always does.
+test_transferNeedsTheOwnerOfTheSendingAccount : Script ()
+test_transferNeedsTheOwnerOfTheSendingAccount = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+      bob = accountOf s.bob
+  held <- mint s alice 10.0
+  rejectsTransferBy s UnauthorizedTransfer [s.bob] alice bob 10.0 held
+  rejectsTransferBy s UnauthorizedTransfer [s.registry.admin] alice bob 10.0 held
+  rejectsTransferBy s ForeignTransferActor [s.alice, s.bob] alice bob 10.0 held
+  transferFrom s alice bob 10.0 held
+  pure ()
+
+-- | A transfer states a positive amount that its input holdings cover, of an
+-- instrument of the registry.
+test_transferStatesWhatItMoves : Script ()
+test_transferStatesWhatItMoves = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+      bob = accountOf s.bob
+      savings = alice with id = "savings"
+  openAccount s.registry s.instrumentId savings
+  held <- mint s alice 10.0
+  saved <- mint s savings 10.0
+  forA_ [0.0, -1.0] $ \amount -> rejectsTransfer s InvalidTransferAmount alice bob amount held
+  rejectsTransfer s UncoveredAmount alice bob 10.1 held
+  rejectsTransfer s ForeignHolding alice bob 15.0 (held ++ saved)
+  foreign <- transferOf s alice bob 10.0 held
+  (options, commands) <- transferBy s [s.alice] (foreign with instrumentId.admin = s.stranger)
+  mustFail ForeignInstrument options commands
+
+-- | A transfer is carried out between the time at which it was requested and
+-- its deadline.
+test_transferKeepsItsTimeBounds : Script ()
+test_transferKeepsItsTimeBounds = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+      bob = accountOf s.bob
+  held <- mint s alice 10.0
+  now <- getTime
+  requested <- transferOf s alice bob 10.0 held
+  (options, commands) <- transferBy s [s.alice]
+    (requested with requestedAt = now `addRelTime` minutes 1)
+  mustFail UnrequestedTransfer options commands
+  passTime (hours 1)
+  (options, commands) <- transferBy s [s.alice] requested
+  mustFail ExpiredTransfer options commands
+  -- The same transfer, requested anew, is carried out.
+  transferFrom s alice bob 10.0 held
+  pure ()
+
+
+-- | The parties of an account see its holdings, and those of the sending account
+-- see its transfers: the provider of an account as well as its owner, and the
+-- custodian of a custody account (CIP-0112).
+test_providerSeesHoldingsAndTransfersOfItsAccounts : Script ()
+test_providerSeesHoldingsAndTransfersOfItsAccounts = do
+  s <- setUp allActions
+  let managed = Account with owner = Some s.alice; provider = Some s.auditor; id = "managed"
+      bob = accountOf s.bob
+  openAccount s.registry s.instrumentId managed
+  held <- mint s managed 50.0
+  instructed <- transferOf s managed bob 10.0 held
+  observers <- observersOfTransfer s.registry instructed
+  expect "a party of the sending account does not see the transfer"
+    (all (`elem` observers) [s.alice, s.auditor])
+  transferFrom s managed bob 10.0 held
+  byCourt s (seizeOf s "A" managed 15.0) . map fst =<< holdingsOf s managed
+  forA_ [(s.auditor, managed), (s.custodian, custodyAccountOf s managed "A")] $ \(provider, account) -> do
+    expected <- map fst <$> holdingsOf s account
+    seen <- queryInterface @Holding provider
+    sort (map fst seen) === sort expected
+
+
+-- Guards, locks, and marks
+---------------------------
+
+-- | The owner of an account cannot get around an effect by leaving out the
+-- state of an account or of the instrument, which the registry supplies with a
+-- transfer, or by replacing it with a contract of its own.
+test_ownerCannotLeaveOutOrReplaceTheStateOfAnAccount : Script ()
+test_ownerCannotLeaveOutOrReplaceTheStateOfAnAccount = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+  held <- mint s alice 10.0
+  byCourt s (freezeOf s "A" alice None) []
+  byCourt s (instrumentWide (restrictOf s "B" alice barSending)) []
+  instructed <- transferOf s alice (accountOf s.bob) 1.0 held
+  attempts <- transferAccessWithOtherContracts s.registry s.alice instructed
+  expect "the registry supplies nothing that the owner could leave out" (length attempts > 0)
+  forA_ attempts $ \access ->
+    mustFail MissingGuard (actAs s.alice <> discloseMany access.disclosures) $
+      exerciseCmd access.factoryCid TransferFactory_Transfer with
+        transfer = instructed; actors = [s.alice]; extraArgs = access.extraArgs
+
+-- | An account and an instrument have one guard each. A second one would not
+-- list the effects in force, and an operation that used it would get around
+-- them.
+test_nothingIsOpenedTwice : Script ()
+test_nothingIsOpenedTwice = do
+  s <- setUp allActions
+  forA_ [None, Some (accountOf s.alice), Some (accountOf s.bob)] $ \account -> do
+    commands <- opening s.registry s.instrumentId account
+    mustFail ReusedId (actAs s.registry.admin) commands
+  openAccount s.registry s.instrumentId (accountOf s.auditor)
+
+-- | Only a SEIZE sets up a custody account.
+test_custodyAccountIsNotOpenedByHand : Script ()
+test_custodyAccountIsNotOpenedByHand = do
+  s <- setUp allActions
+  commands <- opening s.registry s.instrumentId (Some (custodyAccountOf s (accountOf s.alice) "A"))
+  mustFail CustodyAccountOpened (actAs s.registry.admin) commands
+
+-- | The registry issues no lock that never ends, none whose deadline would
+-- restart when the holding is recreated, and none on a holding that a FREEZE
+-- is due.
+test_locksAreIssuedWhereTheyCanBeKept : Script ()
+test_locksAreIssuedWhereTheyCanBeKept = do
+  s <- setUp allActions
+  now <- getTime
+  let alice = accountOf s.alice
+      lock = vestingUntil s (now `addRelTime` days 30)
+      refused violation issued = do
+        commands <- issuance s.registry s.instrumentId alice 10.0 (Some issued)
+        mustFail violation (actAs s.registry.admin) commands
+  refused RelativeLock (lock with expiresAfter = Some (days 1))
+  refused EndlessLock (lock with expiresAt = None)
+  mintWithLock s alice 10.0 (Some lock)
+  byCourtWithRegistry s (freezeOf s "A" alice (Some 5.0)) []
+  refused LockUnderAFreeze lock
+  mint s alice 10.0
+  -- Nothing is outstanding any more, so there is room for the lock again.
+  mintWithLock s alice 10.0 (Some lock)
+  contentsOf s alice `yields` [(10.0, []), (10.0, []), (5.0, []), (5.0, ["A"])]
+
+-- | The registry marks what a FREEZE restrains without a mark, and nothing else.
+test_onlyRestrainedHoldingsAreMarked : Script ()
+test_onlyRestrainedHoldingsAreMarked = do
+  s <- setUp allActions
+  now <- getTime
+  let alice = accountOf s.alice
+      lock = vestingUntil s (now `addRelTime` days 30)
+      refused violation holdingCids = do
+        commands <- marking s.registry s.instrumentId alice holdingCids
+        mustFail violation (actAs s.registry.admin) commands
+  held <- mint s alice 10.0
+  locked <- mintWithLock s alice 10.0 (Some lock)
+  refused NothingToMark held
+  byCourt s (freezeOf s "A" alice None) []
+  refused LockedHoldingMarked locked
+  marked <- mark s alice held
+  refused NothingToMark marked
+
+-- | Credits to a frozen account arrive as marked holdings, which the owner
+-- cannot merge and which the command that ends the FREEZE has to name one by
+-- one. The registry can merge those that carry the same marks.
+test_holdingsWithTheSameMarksAreMerged : Script ()
+test_holdingsWithTheSameMarksAreMerged = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+      refused holdingCids = do
+        commands <- merging s.registry s.instrumentId alice holdingCids
+        mustFail UnlikeHoldings (actAs s.registry.admin) commands
+  free <- (++) <$> mint s alice 1.0 <*> mint s alice 1.0
+  refused free
+  byCourt s (freezeOf s "A" alice None) free
+  byRegulator s (freezeOf s "B" alice (Some 2.0)) =<< holdingsMarked s alice "A"
+  forA_ [3.0, 4.0, 5.0] $ mint s alice
+  contentsOf s alice `yields`
+    [(5.0, ["A"]), (4.0, ["A"]), (3.0, ["A"]), (1.0, ["A", "B"]), (1.0, ["A", "B"])]
+
+  everything@[five, four, three, one, other] <- map fst <$> holdingsOf s alice
+  refused everything
+  refused [five]
+  merge s alice [five, four, three]
+  merge s alice [one, other]
+  contentsOf s alice `yields` [(12.0, ["A"]), (2.0, ["A", "B"])]
+  -- The FREEZE effects restrain what they did before, and end as usual.
+  freeze <- refresh s "B"
+  byRegulator s (reversalOf s RR_Unfreeze "undo-B" freeze) =<< holdingsMarked s alice "B"
+  contentsOf s alice `yields` [(12.0, ["A"]), (2.0, ["A"])]
+
+
+-- The first version of the holding interface
+---------------------------------------------
+
+-- | A wallet that knows only CIP-0056 sees marked holdings as locked, in place
+-- and in custody. That version has no accounts, so the provider and the id of
+-- the account are in the metadata (CIP-0112, section 5.1).
+test_walletsOfTheFirstVersionSeeMarkedHoldingsAsLocked : Script ()
+test_walletsOfTheFirstVersionSeeMarkedHoldingsAsLocked = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+  held <- mint s alice 100.0
+  byCourt s (freezeOf s "A" alice (Some 60.0)) held
+  byRegulator s (seizeOf s "B" alice 30.0) =<< holdingsUnmarked s alice
+  found <- queryInterface @V1.Holding s.alice
+  [frozen, seized, free] <- pure (sortOn (\holding -> negate holding.amount) (mapOptional snd found))
+  forA_ [(frozen, 60.0), (seized, 30.0), (free, 10.0)] $ \(holding, amount) -> do
+    (holding.owner, holding.amount) === (s.alice, amount)
+    (holding.instrumentId.admin, holding.instrumentId.id) === (s.registry.admin, s.instrumentId.id)
+  fmap (.holders) frozen.lock === Some [s.registry.admin]
+  fmap (sort . (.holders)) seized.lock === Some (sort [s.registry.admin, s.custodian])
+  free.lock === None
+  TextMap.toList frozen.meta.values === [("cip-tbd/reg-effects", "A")]
+  TextMap.toList seized.meta.values ===
+    [ ("cip-112/account.id", "cip-tbd/custody/B")
+    , ("cip-112/account.provider", partyToText s.custodian)
+    , ("cip-tbd/reg-effects", "B") ]
+  TextMap.toList free.meta.values === []

@@ -1,0 +1,178 @@
+-- Copyright (c) 2026 Oraclizer Labs, Inc.
+-- SPDX-License-Identifier: Apache-2.0
+
+-- | The rules that depend only on a command and on the effect it names: the
+-- fields of section 4 and the transitions of section 6.
+module RcpActions.Registry.CommandRules where
+
+import DA.Optional (isNone, isSome, optionalToList)
+import DA.Text qualified as T
+
+import Splice.Api.Token.HoldingV2
+import Splice.Api.Token.MetadataV1
+import Splice.Api.Token.Regulatory.V1
+
+import RcpActions.Registry.Effect
+import RcpActions.Registry.Names
+
+
+-- Commands
+-----------
+
+-- | What action commands and reversals have in common. A reversal takes its
+-- action, instrument, scope, restriction, and case from the effect it ends.
+data Step = Step with
+    commandId : Text
+    kind : RegulatoryCommandKind
+    action : RegulatoryAction
+      -- ^ The action or, for a reversal, the action that it reverses.
+    instrumentId : InstrumentId
+    scope : Scope
+    amount : Optional Decimal
+    restriction : Optional Restriction
+    caseId : Text
+    authority : Authority
+    provenance : Optional Text
+    observers : [Party]
+    executeBefore : Optional Time
+    meta : Metadata
+
+actionStep : ActionCommand -> Step
+actionStep ActionCommand{..} = Step with kind = RCK_Action action; ..
+
+reversalStep : ReversalCommand -> RegulatoryEffectView -> Step
+reversalStep ReversalCommand{..} effect = Step with
+  kind = RCK_Reversal reversal
+  action = effect.action
+  instrumentId = effect.instrumentId
+  scope = effect.scope
+  amount = None
+  restriction = effect.restriction
+  caseId = effect.caseId
+  ..
+
+-- | The effects that a command names, in the order `continues`, `overrides`.
+namedEffects : RegulatoryCommand -> [ContractId RegulatoryEffect]
+namedEffects command = case command of
+  RC_Action action -> optionalToList action.continues ++ action.overrides
+  RC_Reversal reversal -> [reversal.effectCid]
+
+-- | A command with the effects it names replaced, in the same order.
+withEffects : [ContractId RegulatoryEffect] -> RegulatoryCommand -> RegulatoryCommand
+withEffects effectCids command = case (command, effectCids) of
+  (RC_Action action, first :: rest) | isSome action.continues ->
+    RC_Action action with continues = Some first; overrides = rest
+  (RC_Action action, _) -> RC_Action action with overrides = effectCids
+  (RC_Reversal reversal, effectCid :: _) -> RC_Reversal reversal with effectCid
+  (RC_Reversal _, []) -> command
+
+
+-- Rules
+--------
+
+-- | What a command has to meet, with the complaint if it does not.
+type Rule = (Text, Bool)
+
+-- | Whether a case accepts a command, by the transition table of section 6.
+--
+-- The effect in force is the state of its case: none for a case that starts
+-- with the command, a FREEZE for Frozen, a RESTRICT for Restricted, and a
+-- SEIZE for Custody. A closed case has no effect that a command could name.
+accepts : Optional RegulatoryAction -> RegulatoryCommandKind -> Bool
+accepts inForce kind = case inForce of
+  None -> case kind of
+    RCK_Action _ -> True
+    RCK_Reversal _ -> False
+  Some RA_Freeze -> kind `elem`
+    [RCK_Reversal RR_Unfreeze, RCK_Action RA_Seize, RCK_Action RA_Confiscate]
+  Some RA_Restrict -> kind `elem`
+    [RCK_Reversal RR_Unrestrict, RCK_Action RA_Freeze, RCK_Action RA_Confiscate]
+  Some RA_Seize -> kind `elem`
+    [ RCK_Reversal RR_Release
+    , RCK_Action RA_Confiscate, RCK_Action RA_Liquidate, RCK_Action RA_Recover ]
+  Some _ -> False
+
+-- | The rules for every command. `ended` is the effect that the command names
+-- in `continues` or `effectCid`.
+stepRules : Time -> [Party] -> Optional RegulatoryEffectView -> Step -> [Rule]
+stepRules now actors ended step =
+  [ ( "the commandId is empty, has more than 200 characters, or contains a comma"
+    , step.commandId /= "" && T.length step.commandId <= 200 && not ("," `T.isInfixOf` step.commandId) )
+  , ( "the case does not accept the command in its current state"
+    , accepts (fmap (.action) ended) step.kind )
+  , ( "the authority's party is not among the actors"
+    , optional True (`elem` actors) step.authority.party )
+  , ( "the provenance is not an algorithm prefix and a hex digest"
+    , optional True isCommitment step.provenance )
+  , ( "the deadline of the command has passed"
+    , optional True (now <) step.executeBefore )
+  ]
+
+-- | The rules for the fields of an action command.
+actionRules : Optional RegulatoryEffectView -> ActionCommand -> [Rule]
+actionRules ended command =
+    [ ( "the caseId has more than 200 characters"
+      , T.length command.caseId <= 200 )
+    , ( "the caseId is not that of the effect that the command continues"
+      , optional True (\effect -> effect.caseId == command.caseId) ended )
+    , ( "the subject is not that of the effect that the command continues"
+      , optional True (\effect ->
+          effect.instrumentId == command.instrumentId && effect.scope == command.scope) ended )
+    , ( "the account in scope has no owner, or the action does not apply to an instrument"
+      , case command.scope of
+          Scope_Account account -> isSome account.owner
+          Scope_Instrument -> command.action `elem` [RA_Freeze, RA_Restrict] )
+    , ( "the amount is missing, not positive, or not allowed for the command"
+      , amountIsAllowed (fmap (.action) ended) command )
+    , ( "a custodian is named for an action other than SEIZE, or missing for SEIZE"
+      , isSome command.custodian == (command.action == RA_Seize) )
+    , ( "the custodian is the owner of the account in scope"
+      , isNone command.custodian || command.custodian /= (scopeAccount command.scope >>= (.owner)) )
+    , ( "a destination is named for an action that credits none, or missing for one that does"
+      , isSome command.destination == disposes command.action )
+    , ( "the action does not credit such a destination"
+      , optional True (canCredit command) command.destination )
+    , ( "a restriction is named for an action other than RESTRICT, or missing for RESTRICT"
+      , isSome command.restriction == (command.action == RA_Restrict) )
+    , ( "the restriction bars nothing"
+      , optional True (\restriction -> restriction.send || restriction.receive) command.restriction )
+    , ( "the command overrides the effect that it continues"
+      , all (\effectCid -> Some effectCid /= command.continues) command.overrides )
+    , ( "an action that moves no holding overrides an effect"
+      , null command.overrides || command.action == RA_Seize || disposes command.action )
+    ]
+
+-- | Whether the amount of a command is as section 4 requires. A command that
+-- continues a FREEZE or a custody acts on everything the effect restrains and
+-- states no amount.
+amountIsAllowed : Optional RegulatoryAction -> ActionCommand -> Bool
+amountIsAllowed ended command = case command.action of
+    RA_Restrict -> isNone command.amount
+    RA_Freeze | command.scope == Scope_Instrument -> isNone command.amount
+              | otherwise -> optional True (> 0.0) command.amount
+    _ | ended `elem` [Some RA_Freeze, Some RA_Seize] -> isNone command.amount
+      | otherwise -> optional False (> 0.0) command.amount
+
+-- | Whether an action moves holdings to a destination for good.
+disposes : RegulatoryAction -> Bool
+disposes action = action `elem` [RA_Confiscate, RA_Liquidate, RA_Recover]
+
+-- | Whether a command that disposes of holdings can credit an account: that of
+-- another holder, because a move between accounts of one owner is none of the
+-- six actions (section 2), or for a CONFISCATE the burn account (section 7).
+canCredit : ActionCommand -> Account -> Bool
+canCredit command destination
+  | destination == burnAccount = command.action == RA_Confiscate
+  | otherwise =
+      isSome destination.owner
+      && destination.owner /= (scopeAccount command.scope >>= (.owner))
+      && not (isCustodyAccount destination)
+
+-- | Whether a text is an algorithm prefix and a hex digest, separated by a
+-- colon (section 4, `provenance`).
+isCommitment : Text -> Bool
+isCommitment text = case T.splitOn ":" text of
+    [algorithm, digest] -> algorithm /= "" && digest /= "" && all isHexDigit (T.explode digest)
+    _ -> False
+  where
+    isHexDigit digit = digit `elem` T.explode "0123456789abcdefABCDEF"

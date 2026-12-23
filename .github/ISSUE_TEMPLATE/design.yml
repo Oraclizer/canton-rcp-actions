@@ -1,0 +1,36 @@
+name: Design question or counterexample
+description: Challenge a rule or a boundary, or show a case that the design handles wrongly
+title: "[Design]: "
+body:
+  - type: input
+    id: location
+    attributes:
+      label: Document or code
+      placeholder: README.md, the section or file in question
+    validations:
+      required: true
+  - type: input
+    id: commit
+    attributes:
+      label: Commit
+      placeholder: 40-character commit SHA
+    validations:
+      required: true
+  - type: textarea
+    id: concern
+    attributes:
+      label: Concern
+      description: Give the counterexample, the two readings that conflict, or the missing case.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed resolution
+  - type: checkboxes
+    id: security
+    attributes:
+      label: Security confirmation
+      options:
+        - label: This report contains no private vulnerability or exploit details.
+          required: true

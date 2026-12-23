@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Where the six actions come from
+    url: https://github.com/Oraclizer/canton-rcp-actions/blob/main/docs/rcp.md
+    about: What the Regulatory Compliance Protocol is and what the proposal adds to it
+  - name: Private security report
+    url: https://github.com/Oraclizer/canton-rcp-actions/blob/main/SECURITY.md
+    about: Follow the private reporting policy; do not disclose vulnerabilities in an issue
+  - name: Support policy
+    url: https://github.com/Oraclizer/canton-rcp-actions/blob/main/SUPPORT.md
+    about: What is covered and what to expect

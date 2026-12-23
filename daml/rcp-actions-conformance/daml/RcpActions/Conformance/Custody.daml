@@ -1,0 +1,397 @@
+-- Copyright (c) 2026 Oraclizer Labs, Inc.
+-- SPDX-License-Identifier: Apache-2.0
+
+-- | Commands that move holdings: SEIZE and RELEASE, and CONFISCATE,
+-- LIQUIDATE, and RECOVER (sections 2 and 7).
+module RcpActions.Conformance.Custody where
+
+import DA.Assert ((===))
+import DA.Foldable (forA_)
+import DA.List (sort)
+import DA.Map qualified as Map
+import DA.Time (addRelTime, hours)
+import Daml.Script
+
+import Splice.Api.Token.HoldingV2
+import Splice.Api.Token.Regulatory.V1
+
+import RcpActions.Conformance.Harness
+import RcpActions.Conformance.RegistryUnderTest
+import RcpActions.Conformance.Scenario
+import RcpActions.Conformance.Violation
+
+
+-- SEIZE and RELEASE
+--------------------
+
+-- | A SEIZE moves holdings into an account that the holder still owns and
+-- whose provider is the custodian. Neither of them can move the holdings.
+test_seizeMovesHoldingsIntoCustodyOfTheHoldersOwn : Script ()
+test_seizeMovesHoldingsIntoCustodyOfTheHoldersOwn = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+      bob = accountOf s.bob
+      custodyAccount = custodyAccountOf s alice "A"
+  held <- mint s alice 100.0
+  applied <- byCourt s (seizeOf s "A" alice 60.0) held
+  contentsOf s alice `yields` [(40.0, [])]
+  [(cid, holding)] <- holdingsOf s custodyAccount
+  holding.account === Account with
+    owner = Some s.alice
+    provider = Some s.custodian
+    id = "cip-tbd/custody/A"
+  Some lock <- pure holding.lock
+  sort lock.holders === sort [s.registry.admin, s.custodian]
+
+  (_, effect) <- effectOf s "A"
+  effect.custody === Some custodyAccount
+  effect.scope === Scope_Account alice
+  (effect.amount, effect.restrained) === (Some 60.0, Some 60.0)
+  (applied.receipt.source, applied.receipt.destination) === (Some alice, Some custodyAccount)
+
+  rejectsTransfer s RestrainedHolding custodyAccount bob 10.0 [cid]
+  rejectsTransferBy s RestrainedHolding [s.alice, s.custodian] custodyAccount bob 10.0 [cid]
+  rejectsTransferBy s UnauthorizedTransfer [s.custodian] custodyAccount bob 10.0 [cid]
+
+-- | A RELEASE returns the holdings to the account from which they were taken,
+-- and not to the default account of its owner.
+test_releaseReturnsToTheAccountThatTheEffectRecords : Script ()
+test_releaseReturnsToTheAccountThatTheEffectRecords = do
+  s <- setUp allActions
+  let savings = (accountOf s.alice) with id = "savings"
+  openAccount s.registry s.instrumentId savings
+  byCourt s (seizeOf s "A" savings 10.0) =<< mint s savings 10.0
+  custody <- effectOf s "A"
+  byCourt s (reversalOf s RR_Release "undo-A" custody)
+    =<< holdingsMarked s (custodyAccountOf s savings "A") "A"
+  contentsOf s savings `yields` [(10.0, [])]
+
+-- | A RELEASE returns the custody holdings to the account that the effect
+-- records and takes the mark off them.
+test_releaseReturnsTheHoldingsToTheHolder : Script ()
+test_releaseReturnsTheHoldingsToTheHolder = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+      bob = accountOf s.bob
+      custodyAccount = custodyAccountOf s alice "A"
+  held <- mint s alice 100.0
+  byCourt s (seizeOf s "A" alice 60.0) held
+  custody <- effectOf s "A"
+  inCustody <- holdingsMarked s custodyAccount "A"
+  let release = reversalOf s RR_Release "undo-A" custody
+  rejects s IncompleteInputs [s.court] release []
+  applied <- byCourt s release inCustody
+  (applied.receipt.source, applied.receipt.destination) === (Some custodyAccount, Some alice)
+  (applied.receipt.amount, applied.receipt.restrained) === (None, None)
+  contentsOf s alice `yields` [(60.0, []), (40.0, [])]
+  contentsOf s custodyAccount `yields` []
+  commandsInForce s `yields` []
+  transferFrom s alice bob 100.0 . map fst =<< holdingsOf s alice
+  pure ()
+
+-- | Released holdings are received like any others: a FREEZE of the account
+-- takes what it is due.
+test_releaseIntoAFrozenAccountArrivesMarked : Script ()
+test_releaseIntoAFrozenAccountArrivesMarked = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+  held <- mint s alice 100.0
+  byCourt s (seizeOf s "A" alice 100.0) held
+  byRegulatorWithRegistry s (freezeOf s "B" alice (Some 30.0)) []
+  custody <- effectOf s "A"
+  byCourt s (reversalOf s RR_Release "undo-A" custody)
+    =<< holdingsMarked s (custodyAccountOf s alice "A") "A"
+  contentsOf s alice `yields` [(70.0, []), (30.0, ["B"])]
+
+-- | A SEIZE that continues a FREEZE takes what the FREEZE restrains, and the
+-- effect states what it moved.
+test_seizeOfAFrozenAmountStatesWhatItMoved : Script ()
+test_seizeOfAFrozenAmountStatesWhatItMoved = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+      custodyAccount = custodyAccountOf s alice "B"
+  held <- mint s alice 100.0
+  byCourt s (freezeOf s "A" alice (Some 60.0)) held
+  freeze <- effectOf s "A"
+  applied <- byCourt s (continuing freeze (seizeOf s "B" alice 1.0)) =<< holdingsMarked s alice "A"
+  applied.receipt.parentCommandId === Some "A"
+  (applied.receipt.amount, applied.receipt.restrained) === (None, Some 60.0)
+  statementOf s "B" `yields` (Some 60.0, Some 60.0)
+  contentsOf s custodyAccount `yields` [(60.0, ["B"])]
+  contentsOf s alice `yields` [(40.0, [])]
+  commandsInForce s `yields` ["B"]
+
+-- | A custody account holds what the SEIZE took and nothing else: no
+-- transfer, issue, or disposition credits it.
+test_custodyAccountReceivesNothingElse : Script ()
+test_custodyAccountReceivesNothingElse = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+      bob = accountOf s.bob
+      custodyAccount = custodyAccountOf s alice "A"
+  byCourt s (seizeOf s "A" alice 60.0) =<< mint s alice 60.0
+  others <- mint s bob 50.0
+  rejectsTransfer s CustodyAccountCredited bob custodyAccount 10.0 others
+  issue <- issuance s.registry s.instrumentId custodyAccount 10.0 None
+  mustFail CustodyAccountCredited (actAs s.registry.admin) issue
+  rejects s InvalidDestination [s.court]
+    ((disposalOf s RA_Confiscate "B" bob 10.0) with destination = Some custodyAccount) others
+
+-- | A RELEASE has no `overrides`. While a FREEZE of another case restrains the
+-- custody holdings, they stay where they are.
+test_releaseWaitsForAFreezeOfTheCustodyAccount : Script ()
+test_releaseWaitsForAFreezeOfTheCustodyAccount = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+      custodyAccount = custodyAccountOf s alice "A"
+  byCourt s (seizeOf s "A" alice 60.0) =<< mint s alice 60.0
+  byRegulator s (freezeOf s "B" custodyAccount None) =<< holdingsMarked s custodyAccount "A"
+  contentsOf s custodyAccount `yields` [(60.0, ["A", "B"])]
+  custody <- effectOf s "A"
+  let release = reversalOf s RR_Release "undo-A" custody
+  inCustody <- holdingsMarked s custodyAccount "A"
+  rejects s WrongOverrides [s.court] release inCustody
+
+  freeze <- effectOf s "B"
+  byRegulatorWithRegistry s (reversalOf s RR_Unfreeze "undo-B" freeze) inCustody
+  byCourt s release =<< holdingsMarked s custodyAccount "A"
+  contentsOf s alice `yields` [(60.0, [])]
+
+
+-- CONFISCATE, LIQUIDATE, and RECOVER
+-------------------------------------
+
+-- | Each of the three moves the amount that it states to another holder, for
+-- good: it leaves no effect that could be reversed.
+test_dispositionMovesHoldingsToAnotherHolderForGood : Script ()
+test_dispositionMovesHoldingsToAnotherHolderForGood = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+      treasury = accountOf s.treasury
+  forA_ [(RA_Confiscate, 1.0), (RA_Liquidate, 2.0), (RA_Recover, 3.0)] $ \(action, amount) -> do
+    let name = show action
+    held <- mint s alice 10.0
+    applied <- byCourt s (disposalOf s action name alice amount) held
+    applied.receipt.kind === RCK_Action action
+    applied.effectCid === None
+    (applied.receipt.source, applied.receipt.destination) === (Some alice, Some treasury)
+    (applied.receipt.amount, applied.receipt.restrained) === (Some amount, None)
+  -- The holdings arrive without a mark, and the change stays with the holder.
+  contentsOf s treasury `yields` [(3.0, []), (2.0, []), (1.0, [])]
+  contentsOf s alice `yields` [(9.0, []), (8.0, []), (7.0, [])]
+  commandsInForce s `yields` []
+
+-- | A disposition from custody moves every custody holding and closes the case.
+test_dispositionFromCustodyClosesTheCase : Script ()
+test_dispositionFromCustodyClosesTheCase = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+      treasury = accountOf s.treasury
+  forA_ [RA_Confiscate, RA_Liquidate, RA_Recover] $ \action -> do
+    let name = show action
+        custodyAccount = custodyAccountOf s alice ("seize-" <> name)
+    byCourt s (seizeOf s ("seize-" <> name) alice 10.0) =<< mint s alice 10.0
+    custody <- effectOf s ("seize-" <> name)
+    applied <- byCourt s (continuing custody (disposalOf s action name alice 1.0))
+      =<< holdingsMarked s custodyAccount ("seize-" <> name)
+    (applied.receipt.source, applied.receipt.destination) === (Some custodyAccount, Some treasury)
+    applied.receipt.scope === Scope_Account alice
+    (applied.receipt.amount, applied.receipt.restrained) === (None, Some 10.0)
+    contentsOf s custodyAccount `yields` []
+  balanceOf s treasury `yields` 30.0
+  commandsInForce s `yields` []
+
+-- | A CONFISCATE can cancel holdings by crediting the burn account. The other
+-- two actions cannot, because they pass holdings on.
+test_confiscateToTheBurnAccountCancelsHoldings : Script ()
+test_confiscateToTheBurnAccountCancelsHoldings = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+      burnAccount = Account with owner = None; provider = None; id = "cip-112/burn"
+      cancelling action = (disposalOf s action "A" alice 60.0) with destination = Some burnAccount
+  held <- mint s alice 100.0
+  forA_ [RA_Liquidate, RA_Recover] $ \action ->
+    rejects s InvalidDestination [s.court] (cancelling action) held
+  rejects s InvalidDestination [s.court]
+    ((cancelling RA_Confiscate) with destination = Some (burnAccount with id = "elsewhere")) held
+  applied <- byCourt s (cancelling RA_Confiscate) held
+  applied.receipt.destination === Some burnAccount
+  contentsOf s alice `yields` [(40.0, [])]
+  (Map.size <$> holdingsOfRegistry s) `yields` 1
+  -- Only the holder's side of the movement is reported.
+  map (.account) applied.events === [alice]
+
+-- | Holdings that a disposition credits to a frozen account are restrained on
+-- arrival, as far as the FREEZE is due.
+test_dispositionIntoAFrozenAccountArrivesMarked : Script ()
+test_dispositionIntoAFrozenAccountArrivesMarked = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+      treasury = accountOf s.treasury
+  held <- mint s alice 50.0
+  byRegulatorWithRegistry s (freezeOf s "A" treasury (Some 20.0)) []
+  byCourt s (disposalOf s RA_Recover "B" alice 50.0) held
+  contentsOf s treasury `yields` [(30.0, []), (20.0, ["A"])]
+
+-- | A move between accounts of one owner passes nothing to another holder and
+-- is none of the six actions (section 2).
+test_moveBetweenAccountsOfOneOwnerIsNoDisposition : Script ()
+test_moveBetweenAccountsOfOneOwnerIsNoDisposition = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+      savings = alice with id = "savings"
+  openAccount s.registry s.instrumentId savings
+  held <- mint s alice 50.0
+  forA_ [RA_Confiscate, RA_Liquidate, RA_Recover] $ \action ->
+    rejects s InvalidDestination [s.court]
+      ((disposalOf s action "A" alice 50.0) with destination = Some savings) held
+
+-- | The same holds for a disposition from custody, whose holdings still belong
+-- to the holder.
+test_dispositionFromCustodyCreditsAnotherHolder : Script ()
+test_dispositionFromCustodyCreditsAnotherHolder = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+      savings = alice with id = "savings"
+  openAccount s.registry s.instrumentId savings
+  byCourt s (seizeOf s "A" alice 20.0) =<< mint s alice 20.0
+  custody <- effectOf s "A"
+  inCustody <- holdingsMarked s (custodyAccountOf s alice "A") "A"
+  forA_ [RA_Confiscate, RA_Liquidate, RA_Recover] $ \action ->
+    rejects s InvalidDestination [s.court]
+      ((continuing custody (disposalOf s action "B" alice 1.0)) with destination = Some savings) inCustody
+
+-- | The input holdings have to cover the amount of a command that moves
+-- holdings.
+test_inputsHaveToCoverTheAmount : Script ()
+test_inputsHaveToCoverTheAmount = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+  held <- mint s alice 50.0
+  rejects s UncoveredAmount [s.court] (seizeOf s "A" alice 50.1) held
+  rejects s UncoveredAmount [s.court] (disposalOf s RA_Confiscate "A" alice 10.0) []
+  byCourt s (seizeOf s "A" alice 50.0) held
+  contentsOf s alice `yields` []
+
+-- | Unlike a FREEZE, a command that moves holdings can take a holding with
+-- another lock. What it leaves keeps that lock.
+test_commandThatMovesHoldingsPrevailsOverAnotherLock : Script ()
+test_commandThatMovesHoldingsPrevailsOverAnotherLock = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+      bob = accountOf s.bob
+  now <- getTime
+  let vesting = vestingUntil s (now `addRelTime` hours 2)
+  locked <- mintWithLock s alice 50.0 (Some vesting)
+  rejectsTransfer s LockedHolding alice bob 10.0 locked
+  byCourt s (seizeOf s "A" alice 20.0) locked
+  [(cid, change)] <- holdingsOf s alice
+  (change.amount, change.lock) === (30.0, Some vesting)
+  rejectsTransfer s LockedHolding alice bob 10.0 [cid]
+
+  -- A lock that has ended is no obstacle to a transfer (CIP-0112).
+  passTime (hours 2)
+  transferFrom s alice bob 10.0 [cid]
+  contentsOf s alice `yields` [(20.0, [])]
+
+-- | What a command leaves of a locked holding keeps that lock and has no room
+-- for a mark. A FREEZE of the account restrains it all the same.
+test_restOfALockedHoldingIsRestrainedWithoutAMark : Script ()
+test_restOfALockedHoldingIsRestrainedWithoutAMark = do
+  s <- setUp allActions
+  now <- getTime
+  let alice = accountOf s.alice
+      vesting = vestingUntil s (now `addRelTime` hours 2)
+  locked <- mintWithLock s alice 50.0 (Some vesting)
+  byCourt s (freezeOf s "A" alice None) []
+  freeze <- effectOf s "A"
+  byRegulator s (overriding [freeze] (seizeOf s "B" alice 20.0)) locked
+  [(cid, rest)] <- holdingsOf s alice
+  (rest.amount, rest.lock, marksOf rest) === (30.0, Some vesting, [])
+  rejectsTransfer s RestrainedHolding alice (accountOf s.bob) 1.0 [cid]
+
+-- | A lock for another purpose does not end because its holding is seized. In
+-- custody the holding shows the lock of its mark, and the RELEASE puts the other
+-- lock back, unless its deadline has passed meanwhile.
+test_releasePutsTheOtherLockBack : Script ()
+test_releasePutsTheOtherLockBack = do
+  s <- setUp allActions
+  now <- getTime
+  let alice = accountOf s.alice
+      bob = accountOf s.bob
+      vesting = vestingUntil s (now `addRelTime` hours 2)
+      locksOf account = do
+        holdings <- map snd <$> holdingsOf s account
+        pure [(holding.amount, holding.lock) | holding <- holdings]
+      seizeAndRelease commandId amount held meanwhile = do
+        byCourt s (seizeOf s commandId alice amount) held
+        meanwhile
+        custody <- effectOf s commandId
+        byCourt s (reversalOf s RR_Release ("undo-" <> commandId) custody)
+          =<< holdingsMarked s (custodyAccountOf s alice commandId) commandId
+  locked <- mintWithLock s alice 50.0 (Some vesting)
+  free <- mint s alice 30.0
+  -- The locked holding and a part of the other one are seized.
+  seizeAndRelease "A" 60.0 (locked ++ free) $
+    contentsOf s (custodyAccountOf s alice "A") `yields` [(50.0, ["A"]), (10.0, ["A"])]
+  locksOf alice `yields` [(50.0, Some vesting), (20.0, None), (10.0, None)]
+  (returned, _) :: _ <- holdingsOf s alice
+  rejectsTransfer s LockedHolding alice bob 50.0 [returned]
+
+  seizeAndRelease "B" 50.0 [returned] (passTime (hours 2))
+  locksOf alice `yields` [(50.0, None), (20.0, None), (10.0, None)]
+
+-- | The other lock is put back as well if a second case took the holdings out
+-- of the first custody and returned them there.
+test_otherLockLastsThroughASecondCustody : Script ()
+test_otherLockLastsThroughASecondCustody = do
+  s <- setUp allActions
+  now <- getTime
+  let alice = accountOf s.alice
+      first = custodyAccountOf s alice "A"
+      second = custodyAccountOf s first "B"
+      vesting = vestingUntil s (now `addRelTime` hours 2)
+  locked <- mintWithLock s alice 50.0 (Some vesting)
+  byCourt s (seizeOf s "A" alice 50.0) locked
+  custody <- effectOf s "A"
+  byRegulator s (overriding [custody] (seizeOf s "B" first 50.0)) =<< holdingsMarked s first "A"
+  taken <- effectOf s "B"
+  byRegulator s (reversalOf s RR_Release "undo-B" taken) =<< holdingsMarked s second "B"
+  contentsOf s first `yields` [(50.0, ["A"])]
+  custody <- refresh s "A"
+  byCourt s (reversalOf s RR_Release "undo-A" custody) =<< holdingsMarked s first "A"
+  [(_, returned)] <- holdingsOf s alice
+  (returned.amount, returned.lock) === (50.0, Some vesting)
+
+-- | A disposition passes holdings on without the lock that they had, out of the
+-- account and out of custody.
+test_dispositionEndsTheOtherLock : Script ()
+test_dispositionEndsTheOtherLock = do
+  s <- setUp allActions
+  now <- getTime
+  let alice = accountOf s.alice
+      vesting = vestingUntil s (now `addRelTime` hours 2)
+  locked <- mintWithLock s alice 50.0 (Some vesting)
+  byCourt s (disposalOf s RA_Confiscate "A" alice 10.0) locked
+  byCourt s (seizeOf s "B" alice 40.0) . map fst =<< holdingsOf s alice
+  custody <- effectOf s "B"
+  byCourt s (continuing custody (disposalOf s RA_Liquidate "C" alice 1.0))
+    =<< holdingsMarked s (custodyAccountOf s alice "B") "B"
+  credited <- map snd <$> holdingsOf s (accountOf s.treasury)
+  [(holding.amount, holding.lock) | holding <- credited] === [(40.0, None), (10.0, None)]
+
+-- | Accounts with a provider: the provider is told of what happens to the
+-- account, and only the owner transfers from it.
+test_accountWithAProvider : Script ()
+test_accountWithAProvider = do
+  s <- setUp allActions
+  let bob = accountOf s.bob
+      managed = Account with owner = Some s.alice; provider = Some s.auditor; id = "managed"
+  openAccount s.registry s.instrumentId managed
+  held <- mint s managed 50.0
+  rejectsTransferBy s UnauthorizedTransfer [s.auditor] managed bob 10.0 held
+  transferFrom s managed bob 10.0 held
+  applied <- byCourt s (seizeOf s "A" managed 20.0) . map fst =<< holdingsOf s managed
+  expect "the provider does not receive the receipt" (s.auditor `elem` applied.receiptObservers)
+  -- In the custody account, the custodian takes the place of the provider.
+  contentsOf s (custodyAccountOf s managed "A") `yields` [(20.0, ["A"])]

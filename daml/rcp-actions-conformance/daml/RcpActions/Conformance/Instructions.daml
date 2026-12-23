@@ -1,0 +1,263 @@
+-- Copyright (c) 2026 Oraclizer Labs, Inc.
+-- SPDX-License-Identifier: Apache-2.0
+
+-- | Commands that await the registry (section 5).
+module RcpActions.Conformance.Instructions where
+
+import DA.Assert ((===))
+import DA.Foldable (forA_)
+import DA.List (sort)
+import DA.Time (addRelTime, hours)
+import Daml.Script
+
+import Splice.Api.Token.HoldingV2
+import Splice.Api.Token.Regulatory.V1
+
+import RcpActions.Conformance.Harness
+import RcpActions.Conformance.RegistryUnderTest
+import RcpActions.Conformance.Scenario
+import RcpActions.Conformance.Violation
+
+
+-- | An authority that cannot supply the input holdings leaves the command to
+-- the registry. Nothing is applied until the registry completes the
+-- instruction, and then the receipt has the command's own `commandId`.
+test_registryCompletesAPendingInstruction : Script ()
+test_registryCompletesAPendingInstruction = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+      command = seizeOf s "A" alice 60.0
+  held <- mint s alice 100.0
+  now <- getTime
+  instructionCid <- leaveToRegistry s [s.court] command
+  contentsOf s alice `yields` [(100.0, [])]
+  commandsInForce s `yields` []
+
+  -- The actors can read what they submitted.
+  instruction <- submit s.court $
+    exerciseCmd instructionCid RegulatoryInstruction_PublicFetch with actors = [s.court]
+  instruction.admin === s.registry.admin
+  instruction.command === RC_Action command
+  instruction.actors === [s.court]
+  instruction.requestedAt === now
+
+  applied <- complete s instructionCid (RC_Action command) held
+  applied.receipt.commandId === "A"
+  sort applied.receipt.actors === sort [s.registry.admin, s.court]
+  applied.receipt.authority === courtOrder s
+  contentsOf s (custodyAccountOf s alice "A") `yields` [(60.0, ["A"])]
+  instructionsOf s `yields` 0
+
+-- | The registry completes an instruction under its own rules and no others, so
+-- that the authority which the actors lend to it goes no further than the
+-- command that they signed.
+test_instructionIsCompletedUnderTheRulesOfItsRegistry : Script ()
+test_instructionIsCompletedUnderTheRulesOfItsRegistry = do
+  s <- setUp allActions
+  otherAdmin <- allocateParty "other-registry"
+  other <- setUpRegistry otherAdmin Policy with
+    instruments = [s.instrumentId.id]
+    supportedActions = allActions
+    accepted = [(s.court, allActions, ["court.example"])]
+    authorityParties = [("court.example", s.court)]
+    superior = []
+  let command = freezeOf s "A" (accountOf s.alice) None
+  instructionCid <- leaveToRegistry s [s.court] command
+  (disclosures, commands) <-
+    completionUnderRulesOf other s.registry instructionCid (RC_Action command) []
+  mustFail ForeignRules (actAs s.registry.admin <> disclosures) commands
+  complete s instructionCid (RC_Action command) []
+  pure ()
+
+-- | The registry can also reject an instruction, which archives it.
+test_registryRejectsAPendingInstruction : Script ()
+test_registryRejectsAPendingInstruction = do
+  s <- setUp allActions
+  let command = freezeOf s "A" (accountOf s.alice) None
+  instructionCid <- leaveToRegistry s [s.court] command
+  -- Only the registry decides.
+  mustFail AbsentController (actAs s.court) (rejection instructionCid)
+  submit s.registry.admin (rejection instructionCid)
+  instructionsOf s `yields` 0
+  commandsInForce s `yields` []
+  -- The commandId was not used.
+  byCourt s command []
+  pure ()
+
+-- | Each actor can take the command back until the registry has decided on it.
+-- Nobody else can, and the registry cannot complete it afterwards.
+test_actorWithdrawsAPendingInstruction : Script ()
+test_actorWithdrawsAPendingInstruction = do
+  s <- setUp allActions
+  agent <- allocateParty "agent"
+  served <- withAgents s [(agent, allActions)]
+  let command = freezeOf s "A" (accountOf s.alice) None
+  forA_ [s.court, agent] $ \actor -> do
+    instructionCid <- leaveToRegistry served [s.court, agent] command
+    mustFail ForeignWithdrawal (actAs s.registry.admin) (withdrawal s.registry.admin instructionCid)
+    submit actor (withdrawal actor instructionCid)
+    instructionsOf s `yields` 0
+    commands <- completion served.registry instructionCid (RC_Action command) []
+    mustFail MissingContract (actAs s.registry.admin) commands
+  -- The commandId was not used.
+  byCourt served command []
+  pure ()
+
+-- | A pending instruction is seen by its actors and by nobody else, so that
+-- the holder does not learn of the order before it takes effect (security
+-- consideration 4).
+test_holderDoesNotSeeAPendingInstruction : Script ()
+test_holderDoesNotSeeAPendingInstruction = do
+  s <- setUp allActions
+  leaveToRegistry s [s.court] ((freezeOf s "A" (accountOf s.alice) None) with observers = [s.auditor])
+  visibleTo <- mapA (\party -> length <$> queryInterface @RegulatoryInstruction party)
+    [s.court, s.registry.admin, s.alice, s.auditor, s.regulator, s.stranger]
+  visibleTo === [1, 1, 0, 0, 0, 0]
+
+-- | What does not depend on holdings is checked when the command is
+-- submitted: a command that could never be applied does not become pending.
+test_invalidCommandDoesNotBecomePending : Script ()
+test_invalidCommandDoesNotBecomePending = do
+  s <- setUp allActions
+  access <- pendingAccess s.registry
+  let alice = accountOf s.alice
+      command = seizeOf s "A" alice 10.0
+      refused violation actors invalid = mustFail violation (actAs actors)
+        (exerciseFactory access actors (RC_Action invalid) [])
+  refused UnacceptedActor [s.court, s.stranger] command
+  refused AbsentAuthority [s.regulator] command
+  refused InvalidAmount [s.court] (command with amount = None)
+  held <- mint s alice 10.0
+  -- A command that names input holdings is meant to be applied at once.
+  mustFail InputsWithoutContext (actAs s.court) (exerciseFactory access [s.court] (RC_Action command) held)
+
+-- | The registry completes an instruction against the current contract of the
+-- effect that the command names, which may have been recreated meanwhile.
+test_instructionIsCompletedAgainstTheCurrentEffect : Script ()
+test_instructionIsCompletedAgainstTheCurrentEffect = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+  held <- mint s alice 70.0
+  byCourtWithRegistry s (freezeOf s "A" alice (Some 100.0)) held
+  byCourt s (freezeOf s "B" (accountOf s.bob) None) []
+  freeze <- effectOf s "A"
+  let command = continuing freeze (seizeOf s "C" alice 1.0)
+  instructionCid <- leaveToRegistry s [s.court] command
+
+  -- The account receives holdings, and the registry recreates the effect.
+  mint s alice 20.0
+  (currentCid, _) <- refresh s "A"
+  marked <- holdingsMarked s alice "A"
+  -- The contract that the command names is gone, and another effect will not do.
+  (otherCid, _) <- effectOf s "B"
+  commands <- completion s.registry instructionCid (RC_Action command) marked
+  mustFail MissingContract (actAs s.registry.admin) commands
+  commands <- completion s.registry instructionCid
+    (RC_Action (command with continues = Some otherCid)) marked
+  mustFail StaleEffects (actAs s.registry.admin) commands
+
+  applied <- complete s instructionCid (RC_Action (command with continues = Some currentCid)) marked
+  applied.receipt.parentCommandId === Some "A"
+  applied.receipt.restrained === Some 90.0
+  commandsInForce s `yields` ["B", "C"]
+
+-- | The same goes for the effects that the command overrides, whether or not it
+-- also continues a case.
+test_overridesOfAnInstructionAreTheCurrentEffects : Script ()
+test_overridesOfAnInstructionAreTheCurrentEffects = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+  held <- mint s alice 70.0
+  byCourtWithRegistry s (freezeOf s "A" alice (Some 100.0)) held
+  freeze <- effectOf s "A"
+  let command = orderedBy (regulatorOrder s) (overriding [freeze] (seizeOf s "B" alice 10.0))
+  instructionCid <- leaveToRegistry s [s.regulator] command
+  mint s alice 20.0
+  (currentCid, _) <- refresh s "A"
+  applied <- complete s instructionCid (RC_Action (command with overrides = [currentCid]))
+    =<< holdingsMarked s alice "A"
+  applied.receipt.overridden === ["A"]
+
+test_continuingInstructionOverridesTheCurrentEffects : Script ()
+test_continuingInstructionOverridesTheCurrentEffects = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+  held <- mint s alice 30.0
+  byCourt s (freezeOf s "A" alice (Some 30.0)) held
+  byRegulator s (freezeOf s "B" alice None) =<< holdingsMarked s alice "A"
+  freeze <- effectOf s "A"
+  other <- effectOf s "B"
+  let command = overriding [other] (continuing freeze (seizeOf s "C" alice 30.0))
+  instructionCid <- leaveToRegistry s [s.court] command
+  (currentCid, _) <- refresh s "B"
+  applied <- complete s instructionCid (RC_Action (command with overrides = [currentCid]))
+    =<< holdingsMarked s alice "A"
+  applied.receipt.overridden === ["B"]
+
+-- | A reversal can be left to the registry like an action. An authority leaves
+-- the end of a FREEZE without an amount to it, because only the registry can
+-- tell what the FREEZE has marked.
+test_reversalCanBeLeftToTheRegistry : Script ()
+test_reversalCanBeLeftToTheRegistry = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+  held <- mint s alice 50.0
+  byCourt s (freezeOf s "A" alice None) held
+  freeze <- effectOf s "A"
+  let undo = reversalOf s RR_Unfreeze "undo-A" freeze
+  instructionCid <- leaveToRegistry s [s.court] undo
+  applied <- complete s instructionCid (RC_Reversal undo) =<< holdingsMarked s alice "A"
+  applied.receipt.kind === RCK_Reversal RR_Unfreeze
+  contentsOf s alice `yields` [(50.0, [])]
+
+-- | The rules hold when the instruction is completed, too: the deadline of the
+-- command and the uniqueness of its ids.
+test_completionIsSubjectToTheRulesForCommands : Script ()
+test_completionIsSubjectToTheRulesForCommands = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+  now <- getTime
+  let deadline = now `addRelTime` hours 1
+      command = (freezeOf s "A" alice None) with executeBefore = Some deadline
+  late <- leaveToRegistry s [s.court] command
+  twice <- leaveToRegistry s [s.court] (freezeOf s "B" alice None)
+  byCourt s (freezeOf s "B" (accountOf s.bob) None) []
+  commands <- completion s.registry twice (RC_Action (freezeOf s "B" alice None)) []
+  mustFail ReusedId (actAs s.registry.admin) commands
+
+  passTime (hours 1)
+  commands <- completion s.registry late (RC_Action command) []
+  mustFail DeadlinePassed (actAs s.registry.admin) commands
+
+
+-- Shared steps
+---------------
+
+-- | Have actors submit a command without what it needs, and return the
+-- instruction that it becomes. The effects that it names are disclosed to them.
+leaveToRegistry : IsCommand c => Scenario -> [Party] -> c -> Script (ContractId RegulatoryInstruction)
+leaveToRegistry s actors command = do
+  before <- holdingsOfRegistry s
+  access <- pendingAccess s.registry
+  supplied <- commandAccess s.registry (toCommand command) []
+  result <- submit (actAs actors <> discloseMany supplied.disclosures)
+    (exerciseFactory access actors (toCommand command) [])
+  holdingsOfRegistry s `yields` before
+  case result.output of
+    RegulatoryActionResult_Pending instructionCid -> pure instructionCid
+    _ -> fail "the command is not pending"
+
+-- | Have the registry complete an instruction with the given input holdings.
+-- `current` is its command with the current contracts of the effects it names.
+-- The actors of the command are then those of the instruction and the registry.
+complete
+  : Scenario -> ContractId RegulatoryInstruction -> RegulatoryCommand -> [ContractId Holding]
+  -> Script Applied
+complete s instructionCid current inputHoldingCids = do
+  Some instruction <- queryInterfaceContractId s.registry.admin instructionCid
+  commands <- completion s.registry instructionCid current inputHoldingCids
+  applyWith s (s.registry.admin :: instruction.actors) (actAs s.registry.admin) current inputHoldingCids commands
+
+-- | The number of instructions that await the registry.
+instructionsOf : Scenario -> Script Int
+instructionsOf s = length <$> queryInterface @RegulatoryInstruction s.registry.admin

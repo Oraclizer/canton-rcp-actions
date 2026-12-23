@@ -1,0 +1,26 @@
+# Copyright (c) 2026 Oraclizer Labs, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+sdk-version: 3.5.2
+name: rcp-actions-conformance
+version: 0.1.0
+source: daml
+dependencies:
+  - daml-prim
+  - daml-stdlib
+  - daml-script
+data-dependencies:
+  - ../.dars/splice-api-token-metadata-v1-1.0.0.dar
+  - ../.dars/splice-api-token-holding-v1-1.0.0.dar
+  - ../.dars/splice-api-token-holding-v2-1.0.0.dar
+  - ../.dars/splice-api-token-transfer-instruction-v2-1.0.0.dar
+  - ../.dars/splice-api-token-transfer-events-v2-1.0.0.dar
+  - ../splice-api-token-regulatory-v1/.daml/dist/splice-api-token-regulatory-v1-0.1.0.dar
+  - ../rcp-actions-registry/.daml/dist/rcp-actions-registry-0.1.0.dar
+build-options:
+  - --explicit-serializable=yes
+  - --target=2.3
+  - --ghc-option=-Wunused-binds
+  - --ghc-option=-Wunused-imports
+  - --ghc-option=-Wunused-matches
+  - --ghc-option=-Werror

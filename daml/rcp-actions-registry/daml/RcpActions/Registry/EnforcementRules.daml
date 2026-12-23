@@ -1,0 +1,429 @@
+-- Copyright (c) 2026 Oraclizer Labs, Inc.
+-- SPDX-License-Identifier: Apache-2.0
+
+-- | The factory for regulatory actions and reversals, and the commands that
+-- await the registry (sections 4, 5, and 8).
+module RcpActions.Registry.EnforcementRules where
+
+import DA.Action (void, when)
+import DA.Foldable (forA_)
+import DA.List (dedup)
+import DA.Optional (catOptionals, isNone, optionalToList)
+import DA.TextMap qualified as TextMap
+import DA.Traversable qualified as Traversable
+
+import Splice.Api.Token.HoldingV2
+import Splice.Api.Token.MetadataV1
+import Splice.Api.Token.Regulatory.V1
+import Splice.Api.Token.TransferEventsV2
+
+import RcpActions.Registry.CommandRules
+import RcpActions.Registry.Context
+import RcpActions.Registry.Effect
+import RcpActions.Registry.Events
+import RcpActions.Registry.Guard
+import RcpActions.Registry.Handlers
+import RcpActions.Registry.Holding
+import RcpActions.Registry.Names
+import RcpActions.Registry.UnusedIds
+
+
+-- The registry's policy
+------------------------
+
+-- | A party that the registry accepts as an actor.
+data ActorGrant = ActorGrant with
+    party : Party
+    actions : [RegulatoryAction]
+      -- ^ The actions for which it is accepted, and with them their reversals.
+      -- A command that continues a case also ends the effect in force, so it
+      -- needs the action of that effect as well.
+    authorities : [Text]
+      -- ^ The `id`s of the authorities whose orders it may bring. An authority
+      -- that acts on the ledger brings its own, and an enforcement agent those
+      -- of the authorities it works for.
+  deriving (Eq, Show, Serializable)
+
+-- | An authority's own party. A command may name no other party as that of the
+-- authority, so that an enforcement agent does not pass for the authority
+-- whose order it brings (section 5).
+data AuthorityParty = AuthorityParty with
+    authority : Text
+      -- ^ The `id` of the authority.
+    party : Party
+  deriving (Eq, Show, Serializable)
+
+-- | The registry's recognition that one authority may end what another has
+-- ordered (section 5).
+data Supersession = Supersession with
+    superior : Text
+      -- ^ The `id` of the authority that may end the effect.
+    subordinate : Text
+      -- ^ The `id` of the authority that ordered it.
+  deriving (Eq, Show, Serializable)
+
+-- | The registry's rules for enforcement on a group of instruments.
+--
+-- The policy that section 5 leaves to the registry is on the contract, where
+-- the actors and, by disclosure, the holders can read it. A registry whose
+-- instruments support different actions creates one such contract for each
+-- group of instruments (section 11).
+template EnforcementRules
+  with
+    admin : Party
+    instruments : [Text]
+      -- ^ The identifiers of the instruments that the rules cover.
+    supportedActions : [RegulatoryAction]
+    grants : [ActorGrant]
+      -- ^ The actors accepted besides the registry itself.
+    authorityParties : [AuthorityParty]
+      -- ^ The authorities that act on the ledger, each with its own party.
+    supersessions : [Supersession]
+  where
+    signatory admin
+    observer map (.party) grants
+
+    interface instance RegulatoryActionFactory for EnforcementRules where
+      view = RegulatoryActionFactoryView with
+        admin
+        supportedActions
+        idUniqueness = IdUniqueness_Enforced
+        meta = emptyMetadata
+
+      regulatoryActionFactory_applyImpl self arg =
+        execute this (fromInterfaceContractId self) Submission with
+          actors = arg.actors
+          command = RC_Action arg.command
+          inputHoldingCids = arg.inputHoldingCids
+          extraArgs = arg.extraArgs
+
+      regulatoryActionFactory_reverseImpl self arg =
+        execute this (fromInterfaceContractId self) Submission with
+          actors = arg.actors
+          command = RC_Reversal arg.command
+          inputHoldingCids = arg.inputHoldingCids
+          extraArgs = arg.extraArgs
+
+      regulatoryActionFactory_publicFetchImpl _self _arg =
+        pure (view (toInterface @RegulatoryActionFactory this))
+
+    interface instance RegulatoryReceiptLog for EnforcementRules where
+      view = RegulatoryReceiptLogView with admin; meta = emptyMetadata
+
+      regulatoryReceiptLog_recordImpl _self arg = do
+        assertMsg "the receipt is not recorded by the registry"
+          (arg.admin == admin && arg.receipt.admin == admin)
+        pure RegulatoryReceiptLog_RecordResult
+
+    interface instance EventLog for EnforcementRules where
+      view = EventLogView with admin; meta = emptyMetadata
+
+      eventLog_holdingsChangeImpl _self arg = acceptReport admin arg
+
+    nonconsuming choice EnforcementRules_RefreshEffect : EnforcementRules_RefreshEffectResult
+      -- ^ Recreate a FREEZE or SEIZE effect that operations have changed since
+      -- its contract was created, so that its view states what it restrains now
+      -- (section 7). The registry defers this while a pending instruction
+      -- names the effect.
+      with
+        effectCid : ContractId RegulatoryEffect
+        guardCid : ContractId Guard
+          -- ^ The guard of the account whose holdings the effect restrains.
+      controller admin
+      do
+        inForce@(_, effect) <- fetchEffect admin effectCid
+        guarded@(_, guard) <- guardOf effect.statement.instrumentId (effectAccount effect.statement)
+          =<< fetchGuards [guardCid]
+        refreshedCid <- restate guard inForce
+        updateGuard guarded (settled [effect.statement.commandId] guard)
+        pure EnforcementRules_RefreshEffectResult with effectCid = toInterfaceContractId refreshedCid
+
+data EnforcementRules_RefreshEffectResult = EnforcementRules_RefreshEffectResult with
+    effectCid : ContractId RegulatoryEffect
+      -- ^ The new contract of the effect.
+  deriving (Eq, Show, Serializable)
+
+
+-- Commands that await the registry
+-----------------------------------
+
+-- | A command whose actors submitted it without the contracts it needs.
+--
+-- The actors sign the instruction, so it carries their authority to the
+-- moment at which the registry completes it. The command is then applied under
+-- the rules of the registry, on the authority of its actors together with that
+-- of the registry. The actors lend their authority to this one command: the
+-- registry chooses the contracts that it needs, and no code outside this
+-- package runs with it. Nobody else sees the instruction, and in particular
+-- not the parties of the subject (security consideration 4).
+template PendingInstruction
+  with
+    instruction : RegulatoryInstructionView
+    effectIds : [Text]
+      -- ^ The commandIds of the effects that the command names, in the order
+      -- of 'namedEffects'.
+  where
+    signatory instruction.admin, instruction.actors
+
+    interface instance RegulatoryInstruction for PendingInstruction where
+      view = instruction
+
+    choice PendingInstruction_Complete : RegulatoryActionResult
+      -- ^ Apply the command, with the contracts that the actors could not supply.
+      with
+        rulesCid : ContractId EnforcementRules
+          -- ^ The registry's rules for the instrument of the command.
+        effectCids : [ContractId RegulatoryEffect]
+          -- ^ The current contracts of the effects that the command names, in
+          -- the order of 'namedEffects'. An effect that was recreated since the
+          -- command was submitted has another contract and the same commandId.
+        inputHoldingCids : [ContractId Holding]
+        extraArgs : ExtraArgs
+      controller instruction.admin
+      do
+        rules <- fetch rulesCid
+        assertMsg "the rules are not those of the registry that the instruction names"
+          (rules.admin == instruction.admin)
+        currentIds <- forA effectCids $ \cid -> do
+          (_, effect) <- fetchEffect rules.admin cid
+          pure effect.statement.commandId
+        assertMsg "the effects supplied are not those that the command names" (currentIds == effectIds)
+        result <- execute rules rulesCid Submission with
+          actors = dedup (instruction.admin :: instruction.actors)
+          command = withEffects effectCids instruction.command
+          inputHoldingCids
+          extraArgs
+        case result.output of
+          RegulatoryActionResult_Applied _ _ -> pure result
+          RegulatoryActionResult_Pending _ -> abort "the command was not applied"
+
+    choice PendingInstruction_Reject : PendingInstruction_RejectResult
+      -- ^ Decline the command. The actors see the reason.
+      with
+        reason : Text
+      controller instruction.admin
+      do pure PendingInstruction_RejectResult
+
+    choice PendingInstruction_Withdraw : PendingInstruction_WithdrawResult
+      -- ^ Take the command back, which each of its actors can do until the
+      -- registry has completed or rejected the instruction.
+      with
+        actor : Party
+      controller actor
+      do
+        assertMsg "the party is not an actor of the instruction" (actor `elem` instruction.actors)
+        pure PendingInstruction_WithdrawResult
+
+-- | Empty, and kept for extensibility.
+data PendingInstruction_RejectResult = PendingInstruction_RejectResult {}
+  deriving (Eq, Show, Serializable)
+
+-- | Empty, and kept for extensibility.
+data PendingInstruction_WithdrawResult = PendingInstruction_WithdrawResult {}
+  deriving (Eq, Show, Serializable)
+
+
+-- Applying a command
+---------------------
+
+-- | A command as it reaches the factory.
+data Submission = Submission with
+    actors : [Party]
+    command : RegulatoryCommand
+    inputHoldingCids : [ContractId Holding]
+    extraArgs : ExtraArgs
+
+-- | Check a command and apply it, or leave it to the registry.
+--
+-- A command comes with a choice context if the registry has supplied its
+-- actors with the contracts it needs. Without one it becomes a pending
+-- instruction (section 5).
+execute : EnforcementRules -> ContractId EnforcementRules -> Submission -> Update RegulatoryActionResult
+execute rules rulesCid submission = do
+  now <- getTime
+  (step, inForce, fieldRules) <- case submission.command of
+    RC_Action action -> do
+      inForce <- Traversable.mapA (fetchEffect rules.admin) action.continues
+      pure (actionStep action, inForce, actionRules (stated inForce) action)
+    RC_Reversal reversal -> do
+      inForce@(_, effect) <- fetchEffect rules.admin reversal.effectCid
+      pure (reversalStep reversal effect.statement, Some inForce, [])
+  forA_
+    ( stepRules now submission.actors (stated inForce) step
+      ++ policyRules rules submission.actors (stated inForce) step
+      ++ fieldRules )
+    (uncurry assertMsg)
+
+  if TextMap.null submission.extraArgs.context.values
+    then submitForCompletion rules now submission
+    else apply rules rulesCid now submission step inForce
+  where
+    stated = fmap (\(_, effect) -> effect.statement)
+
+-- | Leave a command to the registry as a pending instruction.
+submitForCompletion : EnforcementRules -> Time -> Submission -> Update RegulatoryActionResult
+submitForCompletion rules now submission = do
+  assertMsg "input holdings are named without the context that the registry supplies with them"
+    (null submission.inputHoldingCids)
+  effectIds <- forA (namedEffects submission.command) $ \cid -> do
+    (_, effect) <- fetchEffect rules.admin cid
+    pure effect.statement.commandId
+  instructionCid <- create PendingInstruction with
+    instruction = RegulatoryInstructionView with
+      admin = rules.admin
+      command = submission.command
+      actors = submission.actors
+      requestedAt = now
+      meta = emptyMetadata
+    effectIds
+  pure RegulatoryActionResult with
+    output = RegulatoryActionResult_Pending with
+      instructionCid = toInterfaceContractId instructionCid
+    meta = emptyMetadata
+
+-- | Apply a command: use its ids, end the effect that it names, carry it out,
+-- create its effect, and record its receipt. All of it is one transaction.
+apply
+  : EnforcementRules -> ContractId EnforcementRules -> Time
+  -> Submission -> Step -> Optional InForce -> Update RegulatoryActionResult
+apply rules rulesCid now submission step inForce = do
+  let supplied = fromContext submission.extraArgs.context
+      ended = fmap snd inForce
+      useSupplied kind id unusedIdsCid = case unusedIdsCid of
+        Some cid -> useId rules.admin kind id cid
+        None -> abort ("no record of unused ids was supplied for " <> id)
+  useSupplied IdKind_Command step.commandId supplied.commandIdsCid
+  when (isNone inForce) $ useSupplied IdKind_Case step.caseId supplied.caseIdsCid
+  forA_ inForce $ \(effectCid, _) -> archive effectCid
+
+  guards <- fetchGuards supplied.guardCids
+  outcome <- handle Execution with
+      step
+      ended
+      inputHoldingCids = submission.inputHoldingCids
+      guards
+      byRegistry = rules.admin `elem` submission.actors
+      eventLogCid = toInterfaceContractId rulesCid
+    submission.command
+
+  let observers = receiptObservers submission.actors step outcome
+      receipt = receiptOf rules.admin now submission.actors step ended outcome
+  effectCid <- Traversable.forA outcome.effect $ \new ->
+    toInterfaceContractId <$> create RegistryEffect with
+      statement = statementOf rules.admin now step new
+      watchers = observers
+  void $ exercise (toInterfaceContractId @RegulatoryReceiptLog rulesCid) RegulatoryReceiptLog_Record with
+    admin = rules.admin
+    receipt
+    observers
+    extraArgs = submission.extraArgs with context = emptyChoiceContext
+  pure RegulatoryActionResult with
+    output = RegulatoryActionResult_Applied with receipt; effectCid
+    meta = emptyMetadata
+
+-- | What the effect of a command states (sections 7 and 9).
+statementOf : Party -> Time -> Step -> NewEffect -> RegulatoryEffectView
+statementOf admin now step new = RegulatoryEffectView with
+  admin
+  commandId = step.commandId
+  action = step.action
+  instrumentId = step.instrumentId
+  scope = step.scope
+  amount = new.amount
+  restrained = new.restrained
+  custody = new.custody
+  restriction = step.restriction
+  caseId = step.caseId
+  authority = step.authority
+  since = now
+  meta = step.meta
+
+-- | The receipt of a command (sections 8 and 9).
+receiptOf : Party -> Time -> [Party] -> Step -> Optional RegistryEffect -> Outcome -> RegulatoryReceipt
+receiptOf admin now actors step ended outcome = RegulatoryReceipt with
+  admin
+  commandId = step.commandId
+  kind = step.kind
+  parentCommandId = fmap (\effect -> effect.statement.commandId) ended
+  overridden = map (.statement.commandId) outcome.overridden
+  instrumentId = step.instrumentId
+  scope = step.scope
+  amount = step.amount
+  restrained = outcome.restrained
+  source = outcome.source
+  destination = outcome.destination
+  restriction = step.restriction
+  caseId = step.caseId
+  authority = step.authority
+  actors
+  provenance = step.provenance
+  appliedAt = now
+  meta = step.meta
+
+-- | The parties that receive the receipt of a command and that observe its
+-- effect (section 8): the actors, the authority's party, the observers that
+-- the command names, the parties of the accounts involved, and the observers
+-- of the effects that the command overrides.
+--
+-- An order that forbids notice keeps the receipt from the holder and from the
+-- provider of its account. Whoever has a part of its own in the command
+-- receives it all the same: a custodian, which is the provider of a custody
+-- account, and the parties of an account of another holder.
+receiptObservers : [Party] -> Step -> Outcome -> [Party]
+receiptObservers actors step outcome = dedup $
+    actors ++ optionalToList step.authority.party ++ step.observers
+    ++ concatMap notified (catOptionals [subject, outcome.source, outcome.destination])
+    ++ filter (`notElem` withheldFrom) (concatMap (.watchers) outcome.overridden)
+  where
+    subject = scopeAccount step.scope
+    noticeWithheld = TextMap.lookup withholdNoticeKey step.meta.values == Some "true"
+    notified account
+      | noticeWithheld && account.owner == (subject >>= (.owner)) =
+          filter (`notElem` holderSide account) (accountParties account)
+      | otherwise = accountParties account
+
+    -- The holder can have been shown an effect that the command overrides.
+    withheldFrom = if noticeWithheld then concatMap holderSide (catOptionals subjects) else []
+    subjects = subject :: map (\effect -> scopeAccount effect.statement.scope) outcome.overridden
+    -- The owner of an account and its provider, unless that is a custodian.
+    holderSide account =
+      optionalToList account.owner ++
+      if isCustodyAccount account then [] else optionalToList account.provider
+
+-- | The registry's policy as rules for a command (section 5). A reversal is
+-- subject to the policy for the action that it reverses.
+--
+-- Not only a reversal but also a command that continues a case ends the
+-- effect it names. Either has to come from the authority that ordered the
+-- effect or from one above it, and from actors that the registry accepts for
+-- the action of the effect. Otherwise a FREEZE could be lifted by those who
+-- may not lift it, by seizing the holdings and releasing them.
+policyRules : EnforcementRules -> [Party] -> Optional RegulatoryEffectView -> Step -> [Rule]
+policyRules rules actors ended step =
+    [ ( "the registry does not administer the instrument"
+      , step.instrumentId.admin == rules.admin )
+    , ( "these rules do not cover the instrument"
+      , step.instrumentId.id `elem` rules.instruments )
+    , ( "the registry does not support the action"
+      , step.action `elem` rules.supportedActions )
+    , ( "the registry does not accept an actor for the action under this authority"
+      , all isAccepted actors )
+    , ( "the party named as the authority's is not the authority's own"
+      , optional True (\party ->
+          (AuthorityParty with authority = step.authority.id; party) `elem` rules.authorityParties)
+          step.authority.party )
+    , ( "the effect was ordered by an authority that the one named does not supersede"
+      , optional True (\effect -> mayEndEffectsOf effect.authority.id) ended )
+    ]
+  where
+    isAccepted actor =
+      actor == rules.admin
+      || all (\action -> any (covers actor action) rules.grants)
+           (step.action :: optionalToList (fmap (.action) ended))
+    covers actor action grant =
+      grant.party == actor
+      && action `elem` grant.actions
+      && step.authority.id `elem` grant.authorities
+    mayEndEffectsOf ordering =
+      step.authority.id == ordering
+      || (Supersession with superior = step.authority.id; subordinate = ordering) `elem` rules.supersessions

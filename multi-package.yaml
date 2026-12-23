@@ -1,0 +1,10 @@
+# Copyright (c) 2026 Oraclizer Labs, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+# The packages of this repository. `dpm build --all` in this directory builds
+# them in the order of their dependencies, once scripts/fetch-token-standard.sh
+# has fetched the packages of the token standard.
+packages:
+  - ./daml/splice-api-token-regulatory-v1
+  - ./daml/rcp-actions-registry
+  - ./daml/rcp-actions-conformance

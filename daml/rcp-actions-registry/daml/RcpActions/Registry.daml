@@ -1,0 +1,85 @@
+-- Copyright (c) 2026 Oraclizer Labs, Inc.
+-- SPDX-License-Identifier: Apache-2.0
+
+-- | A registry of Token Standard V2 holdings that carries out the regulatory
+-- actions of the draft CIP. Section numbers in this package refer to that
+-- draft. Until its text is public, docs/conformance.md lists its requirements
+-- under the same numbers.
+--
+-- The registry signs all of its contracts:
+--
+-- * 'RegistryHolding' is a holding. It carries the marks of the effects that
+--   restrain it.
+-- * 'RegistryEffect' is a FREEZE, a RESTRICT, or a SEIZE in force, which only
+--   its observers see.
+-- * 'Guard' tells operations on an account, or on an instrument, what the
+--   effects in force allow. It is what a transfer reads in place of the effects.
+-- * 'TokenRules' has the ordinary operations: transfers by owners, and the
+--   registry's own choices to open accounts and to issue, mark, and merge
+--   holdings.
+-- * 'EnforcementRules' has the factory for actions and reversals, with the
+--   registry's policy, and records receipts.
+-- * 'PendingInstruction' is a command that awaits the registry. Its actors
+--   sign it as well, and can withdraw it.
+-- * 'UnusedIds' makes the ledger reject an id that is used twice.
+--
+-- A command runs through "RcpActions.Registry.EnforcementRules", which checks
+-- it against "RcpActions.Registry.CommandRules" and the policy, has
+-- "RcpActions.Registry.Handlers" change holdings and guards, and creates the
+-- effect and the receipt. What a FREEZE restrains is decided in one place,
+-- "RcpActions.Registry.Restraint".
+--
+-- The registry runs services off the ledger that this package does not
+-- contain. They look up the contracts in 'SuppliedContracts' for a transfer
+-- or a command, disclose them, mark holdings, and report `paused`.
+module RcpActions.Registry
+  ( -- * Ordinary operations
+    TokenRules(..)
+  , TokenRules_CreateGuard(..)
+  , TokenRules_CreateGuardResult(..)
+  , TokenRules_Mint(..)
+  , TokenRules_MintResult(..)
+  , TokenRules_MarkHoldings(..)
+  , TokenRules_MarkHoldingsResult(..)
+  , TokenRules_MergeHoldings(..)
+  , TokenRules_MergeHoldingsResult(..)
+
+    -- * Enforcement
+  , EnforcementRules(..)
+  , EnforcementRules_RefreshEffect(..)
+  , EnforcementRules_RefreshEffectResult(..)
+  , ActorGrant(..)
+  , AuthorityParty(..)
+  , Supersession(..)
+  , PendingInstruction(..)
+  , PendingInstruction_Complete(..)
+  , PendingInstruction_Reject(..)
+  , PendingInstruction_RejectResult(..)
+  , PendingInstruction_Withdraw(..)
+  , PendingInstruction_WithdrawResult(..)
+
+    -- * State
+  , RegistryHolding(..)
+  , RegistryEffect(..)
+  , Guard(..)
+  , UnusedIds(..)
+  , IdKind(..)
+  , firstGaps
+
+    -- * Names
+  , withholdNoticeKey
+
+    -- * Choice contexts
+  , SuppliedContracts(..)
+  , toContext
+  , fromContext
+  ) where
+
+import RcpActions.Registry.Context
+import RcpActions.Registry.Effect
+import RcpActions.Registry.EnforcementRules
+import RcpActions.Registry.Guard
+import RcpActions.Registry.Holding
+import RcpActions.Registry.Names
+import RcpActions.Registry.TokenRules
+import RcpActions.Registry.UnusedIds

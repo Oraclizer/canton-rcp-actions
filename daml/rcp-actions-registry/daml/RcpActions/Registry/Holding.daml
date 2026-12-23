@@ -1,0 +1,117 @@
+-- Copyright (c) 2026 Oraclizer Labs, Inc.
+-- SPDX-License-Identifier: Apache-2.0
+
+-- | The holdings that this registry issues.
+module RcpActions.Registry.Holding where
+
+import DA.List (dedup)
+import DA.Optional (fromSomeNote, isNone, isSome, optionalToList)
+import DA.Text qualified as T
+import DA.TextMap qualified as TextMap
+import DA.Time (isLedgerTimeGE)
+
+import Splice.Api.Token.HoldingV1 qualified as V1
+import Splice.Api.Token.HoldingV2
+import Splice.Api.Token.MetadataV1
+
+import RcpActions.Registry.Names
+import RcpActions.Registry.Restraint
+
+
+-- | A holding of one instrument in one account.
+--
+-- The registry is the only signatory, so a command needs no confirmation by
+-- the owner. The owner and the provider of the account observe the holding,
+-- though, and their participants have to vet this package: if one of them
+-- withdraws the vetting, no transaction that uses the holding is accepted
+-- (security consideration 3).
+template RegistryHolding
+  with
+    instrumentId : InstrumentId
+    account : Account
+    portion : Portion
+  where
+    signatory instrumentId.admin
+    observer accountParties account
+
+    ensure
+      portion.amount > 0.0
+      && isSome account.owner
+      && (null portion.marks || isNone portion.otherLock)
+      && (isNone portion.lockOnRelease || isCustodyAccount account)
+
+    -- A holding with marks shows them the way section 7 prescribes: as a list
+    -- in its metadata, and as a lock that never expires.
+    interface instance Holding for RegistryHolding where
+      view = HoldingView with
+        account
+        instrumentId
+        amount = portion.amount
+        lock = if null portion.marks
+          then portion.otherLock
+          else Some (markLock instrumentId.admin account)
+        meta = if null portion.marks
+          then emptyMetadata
+          else Metadata with
+            values = TextMap.fromList [(effectsKey, T.intercalate "," portion.marks)]
+
+    -- Wallets that know only CIP-0056 read this interface, and see the same lock.
+    interface instance V1.Holding for RegistryHolding where
+      view = asFirstVersion (view (toInterface @Holding this))
+
+-- | The view of a holding in the first version of the interface. That version
+-- has no accounts, so the provider and the id of the account are given in the
+-- metadata (CIP-0112, section 5.1).
+asFirstVersion : HoldingView -> V1.HoldingView
+asFirstVersion holding = V1.HoldingView with
+    owner = fromSomeNote "the account of a holding has no owner" holding.account.owner
+    instrumentId = V1.InstrumentId with
+      admin = holding.instrumentId.admin
+      id = holding.instrumentId.id
+    amount = holding.amount
+    lock = fmap (\Lock{..} -> V1.Lock with ..) holding.lock
+    meta = Metadata with values = TextMap.union holding.meta.values (TextMap.fromList accountEntries)
+  where
+    accountEntries =
+      [(accountProviderKey, partyToText provider) | provider <- optionalToList holding.account.provider]
+      ++ [(accountIdKey, holding.account.id) | holding.account.id /= ""]
+
+-- | The owner and the provider of an account.
+accountParties : Account -> [Party]
+accountParties account = dedup (optionalToList account.owner ++ optionalToList account.provider)
+
+-- | The lock on a marked holding. The registry holds it, and for a custody
+-- holding the custodian holds it too (section 7).
+markLock : Party -> Account -> Lock
+markLock admin account = Lock with
+  holders = dedup (admin :: if isCustodyAccount account then optionalToList account.provider else [])
+  expiresAt = None
+  expiresAfter = None
+  context = Some markLockContext
+
+-- | Archive holdings of an account and return what they held, in the same
+-- order. A lock that has ended is dropped, and so is the mark of an effect
+-- that the restraints of the account no longer list.
+consumeHoldings
+  : InstrumentId -> Account -> [Restraint] -> [ContractId Holding] -> Update [Portion]
+consumeHoldings instrumentId account restraints holdingCids = forA holdingCids $ \cid -> do
+  let holdingCid = fromInterfaceContractId @RegistryHolding cid
+  holding <- fetch holdingCid
+  assertMsg "an input holding is not of the instrument" (holding.instrumentId == instrumentId)
+  assertMsg "an input holding is not in the account" (holding.account == account)
+  archive holdingCid
+  otherLock <- unlessEnded holding.portion.otherLock
+  lockOnRelease <- unlessEnded holding.portion.lockOnRelease
+  pure (withoutEndedMarks restraints holding.portion with otherLock; lockOnRelease)
+
+-- | A lock, or `None` if it has ended. The registry issues no lock without an
+-- absolute deadline or with a relative one, so `expiresAt` alone tells.
+unlessEnded : Optional Lock -> Update (Optional Lock)
+unlessEnded lock = do
+  ended <- optional (pure False) isLedgerTimeGE (lock >>= (.expiresAt))
+  pure (if ended then None else lock)
+
+-- | Create one holding of an account for each portion.
+createHoldings : InstrumentId -> Account -> [Portion] -> Update [ContractId Holding]
+createHoldings instrumentId account portions = forA portions $ \portion ->
+  toInterfaceContractId <$> create RegistryHolding with instrumentId; account; portion
