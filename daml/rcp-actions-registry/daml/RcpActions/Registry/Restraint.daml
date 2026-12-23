@@ -1,0 +1,254 @@
+-- Copyright (c) 2026 Oraclizer Labs, Inc.
+-- SPDX-License-Identifier: Apache-2.0
+
+-- | What the FREEZE and SEIZE effects in force on one account restrain.
+--
+-- The rules of section 7 on marks, outstanding parts, and the order in which
+-- FREEZE effects are served are stated here once, as pure functions. Commands,
+-- transfers, and mints all apply them.
+module RcpActions.Registry.Restraint where
+
+import DA.List (groupOn, mapAccumL, sortOn)
+import DA.Optional (isSome)
+
+import Splice.Api.Token.HoldingV2 (Lock)
+
+
+-- | A quantity that an account holds, apart from the contract that carries it.
+data Portion = Portion with
+    amount : Decimal
+    marks : [Text]
+      -- ^ The commandIds of the effects whose mark it carries.
+    otherLock : Optional Lock
+      -- ^ A lock placed for a purpose outside the CIP. A holding has room for
+      -- one lock, so a marked portion has none.
+    lockOnRelease : Optional Lock
+      -- ^ For a portion in custody, the other lock that it had when a SEIZE
+      -- took it. The RELEASE puts that lock back.
+  deriving (Eq, Show, Serializable)
+
+-- | A FREEZE or SEIZE effect in force on an account, reduced to what an
+-- operation on the account has to know about it.
+data Restraint = Restraint with
+    commandId : Text
+      -- ^ The command that created the effect.
+    reach : Reach
+  deriving (Eq, Show, Serializable)
+
+-- | How much of its account a restraint covers.
+data Reach
+  = Reach_Amount with
+      outstanding : Decimal
+        -- ^ A FREEZE with an amount. `outstanding` is the part of the amount
+        -- for which no holding carries its mark.
+  | Reach_Everything
+    -- ^ A FREEZE without an amount: every holding of the account. How much that
+    -- is stays out of the restraint, since whoever credits the account reads it.
+  | Reach_Custody with
+      gained : Decimal
+        -- ^ A SEIZE: every holding of its custody account. `gained` is the
+        -- quantity that the custody has received since its effect contract was
+        -- created, less what has left it.
+  deriving (Eq, Show, Serializable)
+
+
+-- Portions
+-----------
+
+-- | A portion that nothing restrains or locks.
+unencumbered : Decimal -> Portion
+unencumbered amount = Portion with
+  amount
+  marks = []
+  otherLock = None
+  lockOnRelease = None
+
+-- | The quantity in a list of portions.
+total : [Portion] -> Decimal
+total portions = sum [portion.amount | portion <- portions]
+
+-- | Whether a portion carries the mark of an effect.
+carries : Text -> Portion -> Bool
+carries commandId portion = commandId `elem` portion.marks
+
+-- | The quantity that carries the mark of an effect.
+markedBy : Text -> [Portion] -> Decimal
+markedBy commandId portions = total (filter (carries commandId) portions)
+
+-- | Take the mark of an effect off a portion.
+unmark : Text -> Portion -> Portion
+unmark commandId portion = portion with marks = filter (/= commandId) portion.marks
+
+-- | Take the marks of effects that have ended off a portion. The effects in
+-- force decide what is restrained, and a mark only shows it (section 7).
+withoutEndedMarks : [Restraint] -> Portion -> Portion
+withoutEndedMarks restraints portion = portion with
+  marks = filter (`elem` map (.commandId) restraints) portion.marks
+
+-- | A portion as it passes from one account of its owner to another: with the
+-- other lock that it had, if any, and without the marks of the account it leaves.
+withoutMarks : Portion -> Portion
+withoutMarks portion = portion with
+  marks = []
+  otherLock = optional portion.otherLock Some portion.lockOnRelease
+  lockOnRelease = None
+
+-- | Join the portions that differ in nothing but their amounts.
+joinAlike : [Portion] -> [Portion]
+joinAlike portions =
+    [first with amount = total alike | alike@(first :: _) <- groupOn kind (sortOn kind portions)]
+  where
+    kind portion = (portion.marks, portion.otherLock, portion.lockOnRelease)
+
+
+-- Restraints
+-------------
+
+-- | Whether a restraint is the custody that a SEIZE set up.
+isCustody : Restraint -> Bool
+isCustody restraint = case restraint.reach of
+  Reach_Custody _ -> True
+  _ -> False
+
+-- | Whether a portion counts toward a FREEZE with an amount. It counts toward
+-- one at most (section 7).
+isCounted : [Restraint] -> Portion -> Bool
+isCounted restraints portion = any counts restraints
+  where
+    counts restraint = case restraint.reach of
+      Reach_Amount _ -> carries restraint.commandId portion
+      _ -> False
+
+-- | The outstanding part of the FREEZE that a command created, or zero if none
+-- of the restraints is one with an amount.
+outstandingOf : Text -> [Restraint] -> Decimal
+outstandingOf commandId restraints =
+  case fmap (.reach) (find (\restraint -> restraint.commandId == commandId) restraints) of
+    Some (Reach_Amount outstanding) -> outstanding
+    _ -> 0.0
+
+-- | The effects that restrain a portion, whether or not it carries their mark
+-- (section 7).
+--
+-- A restraint that reaches everything restrains every portion of the account.
+-- So does a FREEZE with an outstanding part, because the account then holds
+-- less than its FREEZE effects call for, or holds portions that wait for their
+-- marks; only a portion that already counts toward another FREEZE with an
+-- amount is out of its reach.
+restrainersOf : [Restraint] -> Portion -> [Text]
+restrainersOf restraints portion =
+    portion.marks ++
+    [ restraint.commandId
+    | restraint <- restraints
+    , not (carries restraint.commandId portion) && reaches restraint.reach ]
+  where
+    reaches reach = case reach of
+      Reach_Amount outstanding -> outstanding > 0.0 && not (isCounted restraints portion)
+      _ -> True
+
+-- | Put portions of an account under its restraints (section 7).
+--
+-- The restraints are served in the order given, which is the order in which
+-- their commands were applied. One that reaches everything marks every
+-- portion. One with an amount marks portions up to its outstanding part and
+-- splits the last of them if needed. A portion with another lock stays as it
+-- is, since its holding must not be recreated in order to mark it, unless it is
+-- in custody, which sets that lock aside until the RELEASE.
+restrain : [Restraint] -> [Portion] -> ([Restraint], [Portion])
+restrain restraints portions = (served, concat parts)
+  where
+    (served, parts) = mapAccumL restrainOne restraints portions
+
+-- | Put one portion under the restraints. It falls into parts if a FREEZE is
+-- due less than all of it, those of the earlier FREEZE effects first.
+restrainOne : [Restraint] -> Portion -> ([Restraint], [Portion])
+restrainOne restraints portion = (served, parts)
+  where
+    (parts, served) = mapAccumL serve [portion] restraints
+
+    -- Let one restraint mark what it is due of the parts.
+    serve before initial = (concat marked, restraint)
+      where
+        (restraint, marked) = mapAccumL next initial before
+
+    next restraint part
+      | due == 0.0 = (restraint, [part])
+      | otherwise = (extend due restraint, taken :: [rest | rest.amount > 0.0])
+      where
+        due = dueOf restraint part
+        taken = part with
+          amount = due
+          marks = part.marks ++ [restraint.commandId]
+          otherLock = None
+          lockOnRelease = optional part.lockOnRelease Some part.otherLock
+        rest = part with amount = part.amount - due
+
+    dueOf restraint part
+      | carries restraint.commandId part = 0.0
+      | otherwise = case restraint.reach of
+          Reach_Custody _ -> part.amount
+          _ | isSome part.otherLock -> 0.0
+          Reach_Everything -> part.amount
+          Reach_Amount outstanding ->
+            if isCounted restraints part then 0.0 else min outstanding part.amount
+
+-- | Record that a restraint has marked a further quantity or, if the quantity
+-- is negative, that marked holdings have left the account.
+extend : Decimal -> Restraint -> Restraint
+extend quantity restraint = restraint with
+  reach = case restraint.reach of
+    Reach_Amount outstanding -> Reach_Amount (outstanding - quantity)
+    Reach_Everything -> Reach_Everything
+    Reach_Custody gained -> Reach_Custody (gained + quantity)
+
+-- | Record that portions have left the account. What a FREEZE with an amount
+-- loses this way becomes outstanding again (section 6).
+withdraw : [Portion] -> [Restraint] -> [Restraint]
+withdraw portions = map lose
+  where
+    lose restraint = extend (negate (markedBy restraint.commandId portions)) restraint
+
+
+-- Input holdings of commands that move holdings
+------------------------------------------------
+
+-- | A part of an input holding, with the effects that restrain it.
+data Part = Part with
+    portion : Portion
+      -- ^ The part with the marks that it carries once its account is up to date.
+    restrainers : [Text]
+      -- ^ The commandIds of all effects that restrain it. A part with another
+      -- lock is restrained without a mark.
+  deriving (Eq, Show)
+
+-- | Put input holdings under the restraints of their account, and tell for each
+-- of them into which parts it falls and which effects restrain each part.
+--
+-- What a command does therefore does not depend on whether the registry has
+-- marked the holdings before. Holdings with another lock are looked at last,
+-- because a FREEZE with an amount prefers the others (section 7).
+partsOf : [Restraint] -> [Portion] -> ([Restraint], [[Part]])
+partsOf restraints portions = (served, inputs)
+  where
+    (served, marked) = mapAccumL restrainOne restraints portions
+    (_, inputs) = mapAccumL claim served marked
+
+    claim current parts = case parts of
+      [locked] | isSome locked.otherLock ->
+        let (rest, claimed) = restrainOne current (locked with otherLock = None)
+        in (rest, [Part (locked with amount = part.amount) part.marks | part <- claimed])
+      _ -> (current, [Part portion portion.marks | portion <- parts])
+
+-- | Split parts, in the order given, into the amount asked for and the rest.
+-- `None` if they total less.
+takeAmount : Decimal -> [Part] -> Optional ([Part], [Part])
+takeAmount amount parts
+  | amount == 0.0 = Some ([], parts)
+takeAmount _ [] = None
+takeAmount amount (part :: rest)
+  | part.portion.amount <= amount = do
+      (taken, left) <- takeAmount (amount - part.portion.amount) rest
+      Some (part :: taken, left)
+  | otherwise = Some
+      ( [part with portion.amount = amount]
+      , (part with portion.amount = part.portion.amount - amount) :: rest )

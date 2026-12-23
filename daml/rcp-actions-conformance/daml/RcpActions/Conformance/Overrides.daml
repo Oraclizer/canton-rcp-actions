@@ -1,0 +1,410 @@
+-- Copyright (c) 2026 Oraclizer Labs, Inc.
+-- SPDX-License-Identifier: Apache-2.0
+
+-- | Effects of different cases on one subject, and overrides (section 6).
+module RcpActions.Conformance.Overrides where
+
+import DA.Assert ((===))
+import DA.Foldable (forA_)
+import DA.List (sort)
+import DA.Time (addRelTime, hours)
+import Daml.Script
+
+import Splice.Api.Token.Regulatory.V1
+
+import RcpActions.Conformance.Harness
+import RcpActions.Conformance.RegistryUnderTest
+import RcpActions.Conformance.Scenario
+import RcpActions.Conformance.Violation
+
+
+-- | A command moves holdings that a FREEZE of another case restrains only if
+-- it names that FREEZE. The FREEZE keeps its amount, its case stays open, and
+-- the part it lost is outstanding again.
+test_overriddenFreezeKeepsItsAmount : Script ()
+test_overriddenFreezeKeepsItsAmount = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+      bob = accountOf s.bob
+  held <- mint s alice 100.0
+  byCourt s (freezeOf s "A" alice (Some 60.0)) held
+  freeze <- effectOf s "A"
+  marked <- holdingsMarked s alice "A"
+  let confiscate = disposalOf s RA_Confiscate "B" alice 50.0
+
+  rejects s WrongOverrides [s.regulator] (orderedBy (regulatorOrder s) confiscate) marked
+  -- The account holds something else that the FREEZE restrains from now on, and
+  -- only the registry can tell.
+  rejects s UnverifiableOutstandingPart [s.regulator]
+    (orderedBy (regulatorOrder s) (overriding [freeze] confiscate)) marked
+  applied <- byRegulatorWithRegistry s (overriding [freeze] confiscate) marked
+  applied.receipt.overridden === ["A"]
+  (applied.receipt.amount, applied.receipt.restrained) === (Some 50.0, None)
+  balanceOf s (accountOf s.treasury) `yields` 50.0
+  contentsOf s alice `yields` [(40.0, []), (10.0, ["A"])]
+  statementOf s "A" `yields` (Some 60.0, Some 10.0)
+
+  -- The other holding of the account is restrained again, and so is what the
+  -- account receives.
+  free <- holdingsUnmarked s alice
+  rejectsTransfer s RestrainedHolding alice bob 1.0 free
+  mark s alice free
+  mint s alice 25.0
+  contentsOf s alice `yields` [(40.0, ["A"]), (15.0, []), (10.0, ["A"]), (10.0, ["A"])]
+  statement <- snd <$> refresh s "A"
+  (statement.amount, statement.restrained, statement.caseId) === (Some 60.0, Some 60.0, "case-A")
+
+  -- The case of the FREEZE ends by its own reversal.
+  current <- effectOf s "A"
+  byCourt s (reversalOf s RR_Unfreeze "undo-A" current) =<< holdingsMarked s alice "A"
+  commandsInForce s `yields` []
+
+-- | What the overridden FREEZE loses is made up at once from the other input
+-- holdings of the command.
+test_overriddenFreezeRegainsFromTheOtherInputs : Script ()
+test_overriddenFreezeRegainsFromTheOtherInputs = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+  held <- mint s alice 100.0
+  byCourt s (freezeOf s "A" alice (Some 60.0)) held
+  freeze <- effectOf s "A"
+  everything <- map fst <$> holdingsOf s alice
+  byRegulator s (overriding [freeze] (disposalOf s RA_Confiscate "B" alice 30.0)) everything
+  -- 70 are left, of which the FREEZE restrains its 60.
+  contentsOf s alice `yields` [(30.0, ["A"]), (30.0, ["A"]), (10.0, [])]
+  statementOf s "A" `yields` (Some 60.0, Some 60.0)
+
+-- | A FREEZE without an amount is overridden in the same way. It has no part
+-- to lose, and it goes on restraining whatever is left.
+test_freezeWithoutAnAmountCanBeOverridden : Script ()
+test_freezeWithoutAnAmountCanBeOverridden = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+  held <- mint s alice 100.0
+  byCourt s (freezeOf s "A" alice None) held
+  freeze <- effectOf s "A"
+  marked <- holdingsMarked s alice "A"
+  let seize = seizeOf s "B" alice 30.0
+  rejects s WrongOverrides [s.regulator] (orderedBy (regulatorOrder s) seize) marked
+  byRegulator s (overriding [freeze] seize) marked
+  contentsOf s alice `yields` [(70.0, ["A"])]
+  -- The FREEZE does not follow the holdings into custody.
+  contentsOf s (custodyAccountOf s alice "B") `yields` [(30.0, ["B"])]
+
+  current <- effectOf s "A"
+  byCourtWithRegistry s (reversalOf s RR_Unfreeze "undo-A" current) =<< holdingsMarked s alice "A"
+  contentsOf s alice `yields` [(70.0, [])]
+
+-- | A FREEZE restrains holdings that do not carry its mark yet, so they need
+-- the override as well.
+test_unmarkedHoldingsUnderAFreezeNeedTheOverride : Script ()
+test_unmarkedHoldingsUnderAFreezeNeedTheOverride = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+  held <- mint s alice 100.0
+  forA_ [("A", None), ("B", Some 130.0)] $ \(commandId, amount) -> do
+    byCourtWithRegistry s (freezeOf s commandId alice amount) []
+    freeze <- effectOf s commandId
+    let seize = seizeOf s ("seize-" <> commandId) alice 10.0
+    rejects s WrongOverrides [s.regulator] (orderedBy (regulatorOrder s) seize) held
+    byCourtWithRegistry s (reversalOf s RR_Unfreeze ("undo-" <> commandId) freeze) []
+
+  byCourtWithRegistry s (freezeOf s "C" alice (Some 130.0)) []
+  freeze <- effectOf s "C"
+  byRegulatorWithRegistry s (overriding [freeze] (seizeOf s "D" alice 10.0)) held
+  contentsOf s alice `yields` [(90.0, ["C"])]
+  statementOf s "C" `yields` (Some 130.0, Some 90.0)
+
+-- | Custody holdings move under a command of another case only if it overrides
+-- the custody. The custody keeps its amount and states what is left.
+test_custodyCanBeOverridden : Script ()
+test_custodyCanBeOverridden = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+      custodyAccount = custodyAccountOf s alice "A"
+  held <- mint s alice 100.0
+  byCourt s (seizeOf s "A" alice 80.0) held
+  custody <- effectOf s "A"
+  inCustody <- holdingsMarked s custodyAccount "A"
+  let liquidate = disposalOf s RA_Liquidate "B" custodyAccount 50.0
+  rejects s WrongOverrides [s.regulator] (orderedBy (regulatorOrder s) liquidate) inCustody
+  applied <- byRegulator s (overriding [custody] liquidate) inCustody
+  applied.receipt.overridden === ["A"]
+  statementOf s "A" `yields` (Some 80.0, Some 30.0)
+  contentsOf s custodyAccount `yields` [(30.0, ["A"])]
+
+  -- The rest is released to the holder.
+  current <- effectOf s "A"
+  byCourt s (reversalOf s RR_Release "undo-A" current) =<< holdingsMarked s custodyAccount "A"
+  contentsOf s alice `yields` [(30.0, []), (20.0, [])]
+
+-- | A custody that other cases have emptied has nothing left to dispose of. It
+-- is closed by a RELEASE.
+test_emptiedCustodyIsClosedByItsRelease : Script ()
+test_emptiedCustodyIsClosedByItsRelease = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+      custodyAccount = custodyAccountOf s alice "A"
+  held <- mint s alice 80.0
+  byCourt s (seizeOf s "A" alice 80.0) held
+  custody <- effectOf s "A"
+  inCustody <- holdingsMarked s custodyAccount "A"
+  byRegulator s (overriding [custody] (disposalOf s RA_Confiscate "B" custodyAccount 80.0)) inCustody
+  statementOf s "A" `yields` (Some 80.0, Some 0.0)
+
+  current <- effectOf s "A"
+  rejects s NothingRestrained [s.court] (continuing current (disposalOf s RA_Confiscate "C" alice 1.0)) []
+  released <- byCourt s (reversalOf s RR_Release "undo-A" current) []
+  length released.events === 0
+  commandsInForce s `yields` []
+
+-- | A SEIZE can override the custody of another case. When it is released, the
+-- holdings return to the first custody.
+test_holdingsReturnToTheCustodyTheyWereTakenFrom : Script ()
+test_holdingsReturnToTheCustodyTheyWereTakenFrom = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+      first = custodyAccountOf s alice "A"
+      second = custodyAccountOf s first "B"
+  held <- mint s alice 80.0
+  byCourt s (seizeOf s "A" alice 80.0) held
+  custody <- effectOf s "A"
+  inFirst <- holdingsMarked s first "A"
+  byRegulator s (overriding [custody] (seizeOf s "B" first 50.0)) inFirst
+  contentsOf s first `yields` [(30.0, ["A"])]
+  contentsOf s second `yields` [(50.0, ["B"])]
+
+  taken <- effectOf s "B"
+  byRegulator s (reversalOf s RR_Release "undo-B" taken) =<< holdingsMarked s second "B"
+  contentsOf s first `yields` [(50.0, ["A"]), (30.0, ["A"])]
+  current <- refresh s "A"
+  statementOf s "A" `yields` (Some 80.0, Some 80.0)
+
+  -- The first custody then ends with all that is in it again.
+  byCourt s (reversalOf s RR_Release "undo-A" current) =<< holdingsMarked s first "A"
+  balanceOf s alice `yields` 80.0
+
+-- | If the first custody has ended meanwhile, the returned holdings go on to the
+-- account from which it took them, and nothing stays in the custody account.
+test_returnedHoldingsPassThroughACustodyThatHasEnded : Script ()
+test_returnedHoldingsPassThroughACustodyThatHasEnded = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+      first = custodyAccountOf s alice "A"
+      second = custodyAccountOf s first "B"
+  held <- mint s alice 80.0
+  byCourt s (seizeOf s "A" alice 80.0) held
+  custody <- effectOf s "A"
+  byRegulator s (overriding [custody] (seizeOf s "B" first 50.0)) =<< holdingsMarked s first "A"
+  current <- effectOf s "A"
+  byCourt s (reversalOf s RR_Release "undo-A" current) =<< holdingsMarked s first "A"
+  contentsOf s alice `yields` [(30.0, [])]
+
+  taken <- effectOf s "B"
+  released <- byRegulator s (reversalOf s RR_Release "undo-B" taken) =<< holdingsMarked s second "B"
+  (released.receipt.source, released.receipt.destination) === (Some second, Some alice)
+  contentsOf s first `yields` []
+  contentsOf s alice `yields` [(50.0, []), (30.0, [])]
+
+-- | They go on through every custody that has ended, up to one that is still in
+-- force or to the account of the holder.
+test_returnedHoldingsPassThroughSeveralCustodiesThatHaveEnded : Script ()
+test_returnedHoldingsPassThroughSeveralCustodiesThatHaveEnded = do
+  forA_ [True, False] $ \firstHasEnded -> do
+    s <- setUp allActions
+    let alice = accountOf s.alice
+        first = custodyAccountOf s alice "A"
+        second = custodyAccountOf s first "B"
+        third = custodyAccountOf s second "C"
+        releaseOf commandId account = do
+          custody <- effectOf s commandId
+          byCourt s (reversalOf s RR_Release ("undo-" <> commandId) custody)
+            =<< holdingsMarked s account commandId
+    byCourt s (seizeOf s "A" alice 80.0) =<< mint s alice 80.0
+    custodyA <- effectOf s "A"
+    byCourt s (overriding [custodyA] (seizeOf s "B" first 50.0)) =<< holdingsMarked s first "A"
+    custodyB <- effectOf s "B"
+    byCourt s (overriding [custodyB] (seizeOf s "C" second 20.0)) =<< holdingsMarked s second "B"
+
+    if firstHasEnded then releaseOf "A" first >> pure () else pure ()
+    releaseOf "B" second
+    applied <- releaseOf "C" third
+    let returnedTo = if firstHasEnded then alice else first
+    applied.receipt.destination === Some returnedTo
+    contentsOf s second `yields` []
+    contentsOf s first `yields` (if firstHasEnded then [] else [(30.0, ["A"]), (30.0, ["A"]), (20.0, ["A"])])
+    balanceOf s alice `yields` (if firstHasEnded then 80.0 else 0.0)
+
+-- | An overridden effect is recreated for the parties that saw it before.
+test_overriddenEffectKeepsItsObservers : Script ()
+test_overriddenEffectKeepsItsObservers = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+  held <- mint s alice 100.0
+  byCourt s ((freezeOf s "A" alice (Some 60.0)) with observers = [s.auditor]) held
+  freeze <- effectOf s "A"
+  byRegulatorWithRegistry s (overriding [freeze] (disposalOf s RA_Confiscate "B" alice 50.0))
+    =<< holdingsMarked s alice "A"
+  (recreatedCid, _) <- effectOf s "A"
+  observersOf s recreatedCid `yields` [s.court, s.alice, s.auditor]
+
+-- | The receipt of an override reaches the observers of the effect that it
+-- overrides, so that the authority that ordered it learns what took effect
+-- instead.
+test_overrideIsReportedToThoseWhoSawTheOverriddenEffect : Script ()
+test_overrideIsReportedToThoseWhoSawTheOverriddenEffect = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+  held <- mint s alice 100.0
+  byCourt s ((freezeOf s "A" alice None) with observers = [s.auditor]) held
+  freeze <- effectOf s "A"
+  applied <- byRegulator s (overriding [freeze] (disposalOf s RA_Confiscate "B" alice 50.0))
+    =<< holdingsMarked s alice "A"
+  sort applied.receiptObservers === sort [s.regulator, s.court, s.auditor, s.alice, s.treasury]
+
+  -- If the order forbids notice, the holder is left out, although it saw the
+  -- effect that is overridden.
+  freeze <- effectOf s "A"
+  quiet <- byRegulator s
+    ((overriding [freeze] (disposalOf s RA_Confiscate "C" alice 10.0)) with meta = noticeWithheld)
+    =<< holdingsMarked s alice "A"
+  sort quiet.receiptObservers === sort [s.regulator, s.court, s.auditor, s.treasury]
+
+-- | One command can override several effects. The receipt names each of them.
+test_severalEffectsCanBeOverriddenTogether : Script ()
+test_severalEffectsCanBeOverriddenTogether = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+  held <- mint s alice 100.0
+  byCourt s (freezeOf s "A" alice (Some 40.0)) held
+  byCourt s (freezeOf s "B" alice (Some 30.0)) =<< holdingsUnmarked s alice
+  byCourt s (freezeOf s "C" alice None) . map fst =<< holdingsOf s alice
+  [freezeA, freezeB, freezeC] <- mapA (effectOf s) ["A", "B", "C"]
+  everything <- map fst <$> holdingsOf s alice
+  let seize = seizeOf s "D" alice 90.0
+  rejects s WrongOverrides [s.regulator]
+    (orderedBy (regulatorOrder s) (overriding [freezeA, freezeC] seize)) everything
+  applied <- byRegulatorWithRegistry s (overriding [freezeC, freezeA, freezeB] seize) everything
+  applied.receipt.overridden === ["C", "A", "B"]
+  -- The 10 that are left go to the FREEZE that was applied first.
+  contentsOf s alice `yields` [(10.0, ["A", "C"])]
+  statementOf s "A" `yields` (Some 40.0, Some 10.0)
+  statementOf s "B" `yields` (Some 30.0, Some 0.0)
+
+-- | A command can name more holdings than it moves. An effect that restrains
+-- only what the command leaves is not overridden, and the receipt does not say
+-- that it was.
+test_effectThatRestrainsTheRestIsNotOverridden : Script ()
+test_effectThatRestrainsTheRestIsNotOverridden = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+  held <- mint s alice 100.0
+  byCourt s (freezeOf s "A" alice (Some 60.0)) held
+  freeze <- effectOf s "A"
+  free <- holdingsUnmarked s alice
+  marked <- holdingsMarked s alice "A"
+  let seize = seizeOf s "B" alice 40.0
+  rejects s WrongOverrides [s.regulator]
+    (orderedBy (regulatorOrder s) (overriding [freeze] seize)) (free ++ marked)
+  applied <- byRegulator s seize (free ++ marked)
+  applied.receipt.overridden === []
+  contentsOf s alice `yields` [(60.0, ["A"])]
+  statementOf s "A" `yields` (Some 60.0, Some 60.0)
+
+-- | A holding that is not marked yet can be restrained in part. A command that
+-- names it takes what no FREEZE is due first, and needs an override for more.
+test_commandTakesTheFreePartOfAHoldingFirst : Script ()
+test_commandTakesTheFreePartOfAHoldingFirst = do
+  s <- setUp allActions
+  now <- getTime
+  let alice = accountOf s.alice
+  held <- mint s alice 70.0
+  waiting <- mintWithLock s alice 40.0 (Some (vestingUntil s (now `addRelTime` hours 1)))
+  byCourtWithRegistry s (freezeOf s "A" alice (Some 100.0)) held
+  passTime (hours 1)
+  freeze <- effectOf s "A"
+  -- Of the 40 whose lock has ended, the FREEZE is due the 30 that it lacks.
+  let seize amount = orderedBy (regulatorOrder s) (seizeOf s "B" alice amount)
+  rejects s WrongOverrides [s.regulator] (seize 10.5) waiting
+  rejects s WrongOverrides [s.regulator] (overriding [freeze] (seize 10.0)) waiting
+  applied <- byRegulator s (seize 10.0) waiting
+  applied.receipt.overridden === []
+  contentsOf s alice `yields` [(70.0, ["A"]), (30.0, ["A"])]
+
+-- | An override names a FREEZE or SEIZE of another case that restrains what the
+-- command moves. Naming any other effect would record a conflict that did not
+-- occur.
+test_overrideOfAnUnaffectedEffectIsRejected : Script ()
+test_overrideOfAnUnaffectedEffectIsRejected = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+      bob = accountOf s.bob
+  held <- mint s alice 100.0
+  byCourt s (freezeOf s "A" alice (Some 60.0)) held
+  byCourt s (restrictOf s "B" alice barSending) []
+  byCourt s (freezeOf s "C" bob None) []
+  [freeze, restriction, elsewhere] <- mapA (effectOf s) ["A", "B", "C"]
+  marked <- holdingsMarked s alice "A"
+  free <- holdingsUnmarked s alice
+  let seize = seizeOf s "D" alice 10.0
+      asRegulator command = orderedBy (regulatorOrder s) command
+  rejects s WrongOverrides [s.regulator] (asRegulator (overriding [freeze] seize)) free
+  rejects s WrongOverrides [s.regulator] (asRegulator (overriding [restriction] seize)) free
+  rejects s WrongOverrides [s.regulator] (asRegulator (overriding [elsewhere] seize)) free
+  rejects s WrongOverrides [s.regulator] (asRegulator (overriding [freeze, freeze] seize)) marked
+  -- The effect of the command's own case is ended and not overridden.
+  rejects s OwnEffectOverridden [s.court]
+    (overriding [freeze] (continuing freeze (seizeOf s "E" alice 60.0))) marked
+  -- Commands that move nothing have nothing to override.
+  rejects s MisplacedOverrides [s.court] (overriding [freeze] (freezeOf s "F" alice (Some 1.0))) free
+  rejects s MisplacedOverrides [s.court] (overriding [freeze] (restrictOf s "F" alice barSending)) []
+  byRegulator s seize free
+  pure ()
+
+-- | An actor cannot name an effect that it has signed itself in place of the
+-- registry's effect that restrains the holdings.
+test_forgedEffectCannotBeOverridden : Script ()
+test_forgedEffectCannotBeOverridden = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+  held <- mint s alice 50.0
+  byCourt s (freezeOf s "A" alice None) held
+  (_, freeze) <- effectOf s "A"
+  forged <- forgedEffect s.regulator freeze
+  rejects s ForeignEffect [s.regulator]
+    (orderedBy (regulatorOrder s) (overriding [(forged, freeze)] (seizeOf s "B" alice 10.0)))
+    =<< holdingsMarked s alice "A"
+
+-- | A FREEZE marks holdings under the FREEZE of another case without
+-- overriding it, since it takes nothing from it.
+test_freezeOfFrozenHoldingsOverridesNothing : Script ()
+test_freezeOfFrozenHoldingsOverridesNothing = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+  held <- mint s alice 100.0
+  byCourt s (freezeOf s "A" alice None) held
+  applied <- byRegulator s (freezeOf s "B" alice (Some 40.0)) =<< holdingsMarked s alice "A"
+  applied.receipt.overridden === []
+  contentsOf s alice `yields` [(60.0, ["A"]), (40.0, ["A", "B"])]
+  contents <- commandsInForce s
+  contents === ["A", "B"]
+
+-- | RESTRICT effects and effects on the instrument as a whole bar ordinary
+-- operations and no command.
+test_restrictionsBarNoCommand : Script ()
+test_restrictionsBarNoCommand = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+      treasury = accountOf s.treasury
+  held <- mint s alice 100.0
+  byCourt s (restrictOf s "A" alice barBoth) []
+  byCourt s (restrictOf s "B" treasury barBoth) []
+  byCourt s (instrumentWide (freezeOf s "C" alice None)) []
+  byCourt s (seizeOf s "D" alice 60.0) held
+  custody <- effectOf s "D"
+  inCustody <- holdingsMarked s (custodyAccountOf s alice "D") "D"
+  byCourt s (reversalOf s RR_Release "undo-D" custody) inCustody
+  everything <- map fst <$> holdingsOf s alice
+  applied <- byCourt s (disposalOf s RA_Recover "E" alice 100.0) everything
+  applied.receipt.overridden === []
+  balanceOf s treasury `yields` 100.0

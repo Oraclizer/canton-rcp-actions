@@ -1,0 +1,109 @@
+-- Copyright (c) 2026 Oraclizer Labs, Inc.
+-- SPDX-License-Identifier: Apache-2.0
+
+-- | Reports of holding changes in the CIP-0112 event log.
+module RcpActions.Registry.Events where
+
+import DA.Action (unless, void)
+import DA.Optional (isNone)
+import DA.TextMap qualified as TextMap
+
+import Splice.Api.Token.HoldingV2
+import Splice.Api.Token.MetadataV1
+import Splice.Api.Token.Regulatory.V1
+import Splice.Api.Token.TransferEventsV2
+
+import RcpActions.Registry.Holding
+import RcpActions.Registry.Names
+
+
+-- | How a transaction changed the holdings of one account.
+data Change = Change with
+    account : Account
+    consumed : [ContractId Holding]
+    created : [ContractId Holding]
+
+-- | Report that holdings were split, marked, or unmarked in their account.
+-- Their total stays the same, so the report has no transfer legs (section 8).
+reportRearrangement : ContractId EventLog -> InstrumentId -> Metadata -> Change -> Update ()
+reportRearrangement eventLogCid instrumentId meta change =
+  report eventLogCid instrumentId meta change []
+
+-- | A quantity that passes from one account to another.
+data Movement = Movement with
+    legId : Text
+      -- ^ Identifies the transfer leg on both of its sides.
+    amount : Decimal
+    from : Change
+    to : Change
+    legMeta : Metadata
+
+-- | Report a movement to the parties of the account it leaves and to those of
+-- the account it enters. A movement within one account is one report.
+reportMovement : ContractId EventLog -> InstrumentId -> Metadata -> Movement -> Update ()
+reportMovement eventLogCid instrumentId meta movement
+    | movement.from.account == movement.to.account =
+        report eventLogCid instrumentId meta
+          (movement.from with created = movement.from.created ++ movement.to.created)
+          [outgoing, incoming]
+    | otherwise = do
+        report eventLogCid instrumentId meta movement.from [outgoing]
+        report eventLogCid instrumentId meta movement.to [incoming]
+  where
+    outgoing = leg SenderSide movement.to.account
+    incoming = leg ReceiverSide movement.from.account
+    leg side otherside = TransferLegSide with
+      transferLegId = movement.legId
+      side
+      otherside
+      amount = movement.amount
+      instrumentId = instrumentId.id
+      meta = movement.legMeta
+
+-- | Report a change to the parties of its account. The accounts for mints and
+-- burns have no parties, and a change without content is no change.
+report : ContractId EventLog -> InstrumentId -> Metadata -> Change -> [TransferLegSide] -> Update ()
+report eventLogCid instrumentId meta change legs =
+  unless (isNone change.account.owner || null legs && null change.consumed && null change.created) $
+    void $ exercise eventLogCid EventLog_HoldingsChange with
+      admin = instrumentId.admin
+      account = change.account
+      inputHoldingCids = change.consumed
+      transferLegSides = legs
+      outputHoldingCids = change.created
+      observers = accountParties change.account
+      extraArgs = ExtraArgs with context = emptyChoiceContext; meta
+
+-- | What the event log contracts of this registry do with a report: they check
+-- that the registry made it. The report is there to be seen by its observers.
+acceptReport : Party -> EventLog_HoldingsChange -> Update EventLog_HoldingsChangeResult
+acceptReport admin arg = do
+  assertMsg "the event is not reported by the registry" (arg.admin == admin)
+  pure EventLog_HoldingsChangeResult
+
+-- | Metadata that gives the reason of a holding change.
+reasonMeta : Text -> Metadata
+reasonMeta reason = Metadata with values = TextMap.fromList [(reasonKey, reason)]
+
+-- | Metadata of a holding change that a command causes (section 8).
+commandMeta : Text -> RegulatoryCommandKind -> Text -> Metadata
+commandMeta commandId kind caseId = Metadata with
+  values = TextMap.fromList
+    [ (commandIdKey, commandId)
+    , (actionKey, kindName kind)
+    , (caseIdKey, caseId)
+    , (reasonKey, "regulatory " <> kindName kind)
+    ]
+
+-- | The name of an action or a reversal in the event log (section 8).
+kindName : RegulatoryCommandKind -> Text
+kindName kind = case kind of
+  RCK_Action RA_Freeze -> "freeze"
+  RCK_Action RA_Seize -> "seize"
+  RCK_Action RA_Confiscate -> "confiscate"
+  RCK_Action RA_Liquidate -> "liquidate"
+  RCK_Action RA_Restrict -> "restrict"
+  RCK_Action RA_Recover -> "recover"
+  RCK_Reversal RR_Unfreeze -> "unfreeze"
+  RCK_Reversal RR_Release -> "release"
+  RCK_Reversal RR_Unrestrict -> "unrestrict"

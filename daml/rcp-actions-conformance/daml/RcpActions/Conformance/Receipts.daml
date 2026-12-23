@@ -1,0 +1,312 @@
+-- Copyright (c) 2026 Oraclizer Labs, Inc.
+-- SPDX-License-Identifier: Apache-2.0
+
+-- | Receipts, events, and the effects that observers can read (section 8).
+--
+-- That every command has one receipt, and that its events carry the keys of
+-- the CIP and explain the change, is checked for every command of the suite
+-- in "RcpActions.Conformance.Harness".
+module RcpActions.Conformance.Receipts where
+
+import DA.Assert ((===))
+import DA.Foldable (forA_)
+import DA.List (sort)
+import DA.TextMap qualified as TextMap
+import DA.Time (hours)
+import Daml.Script
+
+import Splice.Api.Token.HoldingV2
+import Splice.Api.Token.MetadataV1
+import Splice.Api.Token.Regulatory.V1
+import Splice.Api.Token.TransferEventsV2
+
+import RcpActions.Conformance.Harness
+import RcpActions.Conformance.RegistryUnderTest
+import RcpActions.Conformance.Scenario
+import RcpActions.Conformance.Violation
+
+
+-- | The receipt of an action states the command and what it did, and the
+-- effect states the same facts for as long as it is in force.
+test_receiptAndEffectStateTheCommand : Script ()
+test_receiptAndEffectStateTheCommand = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+      reference = Metadata with values = TextMap.fromList [("cip-tbd/xd-origin", "elsewhere")]
+      command = (freezeOf s "A" alice (Some 60.0)) with
+        caseId = "a case"
+        provenance = Some "sha256:00ff"
+        meta = reference
+  held <- mint s alice 50.0
+  passTime (hours 3)
+  now <- getTime
+  applied <- byCourtWithRegistry s command held
+  applied.receipt === RegulatoryReceipt with
+    admin = s.registry.admin
+    commandId = "A"
+    kind = RCK_Action RA_Freeze
+    parentCommandId = None
+    overridden = []
+    instrumentId = s.instrumentId
+    scope = Scope_Account alice
+    amount = Some 60.0
+    restrained = Some 50.0
+    source = Some alice
+    destination = None
+    restriction = None
+    caseId = "a case"
+    authority = courtOrder s
+    actors = [s.court, s.registry.admin]
+    provenance = Some "sha256:00ff"
+    appliedAt = now
+    meta = reference
+  (_, effect) <- effectOf s "A"
+  effect === RegulatoryEffectView with
+    admin = s.registry.admin
+    commandId = "A"
+    action = RA_Freeze
+    instrumentId = s.instrumentId
+    scope = Scope_Account alice
+    amount = Some 60.0
+    restrained = Some 50.0
+    custody = None
+    restriction = None
+    caseId = "a case"
+    authority = courtOrder s
+    since = now
+    meta = reference
+
+  -- The effect keeps the time at which it took force when it is recreated.
+  passTime (hours 1)
+  mint s alice 10.0
+  (_, recreated) <- refresh s "A"
+  recreated === effect with restrained = Some 60.0
+
+-- | The effect of a RESTRICT and its receipt state what it bars, and so does the
+-- receipt of the UNRESTRICT that ends it.
+test_effectAndReceiptsStateWhatARestrictionBars : Script ()
+test_effectAndReceiptsStateWhatARestrictionBars = do
+  s <- setUp allActions
+  forA_ [("A", barSending), ("B", barReceiving), ("C", barBoth)] $ \(commandId, restriction) -> do
+    applied <- byCourt s (restrictOf s commandId (accountOf s.alice) restriction) []
+    applied.receipt.restriction === Some restriction
+    effect@(_, statement) <- effectOf s commandId
+    statement.restriction === Some restriction
+    ended <- byCourt s (reversalOf s RR_Unrestrict ("undo-" <> commandId) effect) []
+    ended.receipt.restriction === Some restriction
+
+-- | A reversal has observers, a provenance, and metadata of its own, which its
+-- receipt reaches and states.
+test_receiptOfAReversalStatesWhatTheReversalNames : Script ()
+test_receiptOfAReversalStatesWhatTheReversalNames = do
+  s <- setUp allActions
+  let reference = Metadata with values = TextMap.fromList [("cip-tbd/xd-origin", "elsewhere")]
+  held <- mint s (accountOf s.alice) 10.0
+  byCourt s (freezeOf s "A" (accountOf s.alice) (Some 10.0)) held
+  freeze <- effectOf s "A"
+  applied <- byCourt s
+    ((reversalOf s RR_Unfreeze "undo-A" freeze) with
+      observers = [s.auditor]; provenance = Some "sha256:00ff"; meta = reference)
+    =<< holdingsMarked s (accountOf s.alice) "A"
+  (applied.receipt.provenance, applied.receipt.meta) === (Some "sha256:00ff", reference)
+  sort applied.receiptObservers === sort [s.court, s.auditor, s.alice]
+
+-- | The receipt of a reversal names the command whose effect it ends, and the
+-- case, instrument, and subject of that effect.
+test_receiptOfAReversalNamesTheCommandItEnds : Script ()
+test_receiptOfAReversalNamesTheCommandItEnds = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+  byCourt s (restrictOf s "A" alice barSending) []
+  restriction <- effectOf s "A"
+  applied <- byCourt s (reversalOf s RR_Unrestrict "undo-A" restriction) []
+  let receipt = applied.receipt
+  (receipt.kind, receipt.parentCommandId) === (RCK_Reversal RR_Unrestrict, Some "A")
+  (receipt.caseId, receipt.instrumentId) === ("case-A", s.instrumentId)
+  (receipt.scope, receipt.source) === (Scope_Account alice, Some alice)
+  (receipt.amount, receipt.restrained, receipt.destination) === (None, None, None)
+
+-- | The receipt reaches the actors, the authority's party, the observers that
+-- the command names, and the parties of the accounts involved. The effect has
+-- the same observers.
+test_receiptReachesThePartiesConcerned : Script ()
+test_receiptReachesThePartiesConcerned = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+      concerned = sort [s.court, s.registry.admin, s.auditor, s.alice, s.custodian]
+  held <- mint s alice 50.0
+  applied <- apply s [s.registry.admin, s.court]
+    ((seizeOf s "A" alice 50.0) with observers = [s.auditor]) held
+  sort applied.receiptObservers === concerned
+  mapA seesEffect concerned `yields` map (const True) concerned
+  mapA seesEffect [s.bob, s.regulator, s.stranger] `yields` [False, False, False]
+
+  -- A disposition concerns the holder and the account credited.
+  custody <- effectOf s "A"
+  inCustody <- holdingsMarked s (custodyAccountOf s alice "A") "A"
+  disposed <- byCourt s (continuing custody (disposalOf s RA_Confiscate "B" alice 1.0)) inCustody
+  sort disposed.receiptObservers === sort [s.court, s.alice, s.custodian, s.treasury]
+
+-- | If the order forbids notifying the holder, neither the receipt nor the
+-- effect reaches the owner and the provider of the subject account. The token
+-- standard still tells them that their holdings changed (security
+-- consideration 8).
+test_noticeToTheHolderCanBeWithheld : Script ()
+test_noticeToTheHolderCanBeWithheld = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+  held <- mint s alice 50.0
+  applied <- byCourt s
+    ((freezeOf s "A" alice (Some 50.0)) with meta = noticeWithheld; observers = [s.auditor]) held
+  sort applied.receiptObservers === sort [s.court, s.auditor]
+  mapA seesEffect [s.court, s.auditor, s.alice] `yields` [True, True, False]
+  [event] <- pure applied.events
+  event.observers === [s.alice]
+  seen <- queryInterface @Holding s.alice
+  length seen === 1
+
+-- | What an order forbids is notice to the holder and to the provider of the
+-- holder's account. A custodian and the parties of a destination have a part of
+-- their own in the command, and still receive the receipt.
+test_withheldNoticeReachesTheCustodianAndTheDestination : Script ()
+test_withheldNoticeReachesTheCustodianAndTheDestination = do
+  s <- setUp allActions
+  let managed = Account with owner = Some s.alice; provider = Some s.bob; id = "managed"
+      custodyAccount = custodyAccountOf s managed "A"
+  openAccount s.registry s.instrumentId managed
+  held <- mint s managed 50.0
+  seized <- byCourt s ((seizeOf s "A" managed 50.0) with meta = noticeWithheld) held
+  sort seized.receiptObservers === sort [s.court, s.custodian]
+  mapA seesEffect [s.custodian, s.alice, s.bob] `yields` [True, False, False]
+
+  custody <- effectOf s "A"
+  disposed <- byCourt s
+    ((continuing custody (disposalOf s RA_Confiscate "B" managed 1.0)) with meta = noticeWithheld)
+    =<< holdingsMarked s custodyAccount "A"
+  sort disposed.receiptObservers === sort [s.court, s.custodian, s.treasury]
+
+  -- A custodian receives it as such, even if it provides the holder's account.
+  let kept = Account with owner = Some s.alice; provider = Some s.custodian; id = "kept"
+  openAccount s.registry s.instrumentId kept
+  again <- byCourt s ((seizeOf s "C" kept 10.0) with meta = noticeWithheld) =<< mint s kept 10.0
+  sort again.receiptObservers === sort [s.court, s.custodian]
+
+-- | Notice can be withheld for every kind of command that has a subject account.
+test_noticeIsWithheldWhateverTheCommand : Script ()
+test_noticeIsWithheldWhateverTheCommand = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+      quietly command = command with meta = noticeWithheld
+      reaches applied parties = sort applied.receiptObservers === sort parties
+  restricted <- byCourt s (quietly (restrictOf s "A" alice barSending)) []
+  restricted `reaches` [s.court]
+  restriction <- effectOf s "A"
+  unrestricted <- byCourt s ((reversalOf s RR_Unrestrict "undo-A" restriction) with meta = noticeWithheld) []
+  unrestricted `reaches` [s.court]
+  recovered <- byCourt s (quietly (disposalOf s RA_Recover "B" alice 1.0)) =<< mint s alice 1.0
+  recovered `reaches` [s.court, s.treasury]
+  -- A RELEASE credits the account of the holder, which does not learn of it
+  -- from the receipt either.
+  byCourt s (quietly (seizeOf s "C" alice 1.0)) =<< mint s alice 1.0
+  custody <- effectOf s "C"
+  released <- byCourt s ((reversalOf s RR_Release "undo-C" custody) with meta = noticeWithheld)
+    =<< holdingsMarked s (custodyAccountOf s alice "C") "C"
+  released `reaches` [s.court, s.custodian]
+
+-- | The registry can record a receipt again, in a later transaction, for a
+-- party that it left out. Recording a receipt shows it to its observers and
+-- changes nothing.
+test_receiptCanBeRecordedAgainForAPartyLeftOut : Script ()
+test_receiptCanBeRecordedAgainForAPartyLeftOut = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+  held <- mint s alice 50.0
+  applied <- byCourt s ((freezeOf s "A" alice (Some 50.0)) with meta = noticeWithheld) held
+  expect "the holder received the receipt" (s.alice `notElem` applied.receiptObservers)
+  holdings <- holdingsOfRegistry s
+  effects <- effectsInForce s
+
+  (_, tree) <- submitResultAndTree (actAs s.registry.admin) $
+    exerciseCmd (receiptLogOf s.registry) RegulatoryReceiptLog_Record with
+      admin = s.registry.admin
+      receipt = applied.receipt
+      observers = [s.alice]
+      extraArgs = ExtraArgs with context = emptyChoiceContext; meta = emptyMetadata
+  [ExercisedEvent recorded] <- pure tree.rootEvents
+  length recorded.childEvents === 0
+  Some record <- pure (fromAnyChoice @RegulatoryReceiptLog recorded.argument)
+  let shown : RegulatoryReceiptLog_Record = record
+  (shown.receipt, shown.observers) === (applied.receipt, [s.alice])
+  holdingsOfRegistry s `yields` holdings
+  effectsInForce s `yields` effects
+
+-- | A party that is not an observer can read an effect in force that is
+-- disclosed to it, together with the signatories that the ledger computes.
+test_effectIsReadableOnDisclosure : Script ()
+test_effectIsReadableOnDisclosure = do
+  s <- setUp allActions
+  byCourt s (freezeOf s "A" (accountOf s.alice) None) []
+  (effectCid, effect) <- effectOf s "A"
+  let fetchIt = exerciseCmd effectCid RegulatoryEffect_PublicFetch with actors = [s.stranger]
+  mustFail UndisclosedContract (actAs s.stranger) fetchIt
+  access <- commandAccess s.registry (RC_Reversal (reversalOf s RR_Unfreeze "undo-A" (effectCid, effect))) []
+  result <- submit (actAs s.stranger <> discloseMany access.disclosures) fetchIt
+  result.effectView === effect
+  result.signatories === [s.registry.admin]
+
+-- | A command that marks holdings without moving them reports the change
+-- without transfer legs, and a command that moves them reports both sides.
+test_eventsTellMarkingFromMoving : Script ()
+test_eventsTellMarkingFromMoving = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+      custodyAccount = custodyAccountOf s alice "B"
+  held <- mint s alice 50.0
+  frozen <- byCourt s (freezeOf s "A" alice (Some 30.0)) held
+  [event] <- pure frozen.events
+  (event.account, event.transferLegSides) === (alice, [])
+
+  freeze <- effectOf s "A"
+  seized <- byCourt s (continuing freeze (seizeOf s "B" alice 1.0)) =<< holdingsMarked s alice "A"
+  [sent, received] <- pure seized.events
+  (sent.account, received.account) === (alice, custodyAccount)
+  [outgoing] <- pure sent.transferLegSides
+  [incoming] <- pure received.transferLegSides
+  (outgoing.side, outgoing.otherside, outgoing.amount) === (SenderSide, custodyAccount, 30.0)
+  (incoming.side, incoming.otherside, incoming.amount) === (ReceiverSide, alice, 30.0)
+  (outgoing.instrumentId, incoming.instrumentId) === (s.instrumentId.id, s.instrumentId.id)
+  outgoing.transferLegId === incoming.transferLegId
+
+-- | A receipt log and an event log of the registry take records of the
+-- registry only.
+test_logsTakeRecordsOfTheRegistryOnly : Script ()
+test_logsTakeRecordsOfTheRegistryOnly = do
+  s <- setUp allActions
+  applied <- byCourt s (freezeOf s "A" (accountOf s.alice) None) []
+  access <- pendingAccess s.registry
+  let noArgs = ExtraArgs with context = emptyChoiceContext; meta = emptyMetadata
+      byCourtItself = actAs s.court <> discloseMany access.disclosures
+      record admin receipt = exerciseCmd (receiptLogOf s.registry) RegulatoryReceiptLog_Record with
+        admin; receipt; observers = [s.auditor]; extraArgs = noArgs
+      event admin = exerciseCmd (eventLogOf s.registry) EventLog_HoldingsChange with
+        admin
+        account = accountOf s.alice
+        inputHoldingCids = []
+        transferLegSides = []
+        outputHoldingCids = []
+        observers = [s.alice]
+        extraArgs = noArgs
+  mustFail ForeignRecording byCourtItself (record s.court applied.receipt)
+  mustFail ForeignRecording byCourtItself (record s.court (applied.receipt with admin = s.court))
+  mustFail ForeignRecording (actAs s.registry.admin)
+    (record s.registry.admin (applied.receipt with admin = s.court))
+  mustFail AbsentController byCourtItself (record s.registry.admin applied.receipt)
+  mustFail ForeignReport byCourtItself (event s.court)
+  mustFail AbsentController byCourtItself (event s.registry.admin)
+  submit s.registry.admin (record s.registry.admin applied.receipt)
+  submit s.registry.admin (event s.registry.admin)
+  pure ()
+
+-- | Whether a party sees an effect without any disclosure.
+seesEffect : Party -> Script Bool
+seesEffect party = not . null <$> queryInterface @RegulatoryEffect party

@@ -1,0 +1,18 @@
+version: 2
+updates:
+  # The workflows pin every action to a full commit. An update proposes the
+  # commit of a newer version, and the required check has to pass on it.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    # A version that is withdrawn soon after its release is not proposed.
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 5
+    labels:
+      - dependencies
+    groups:
+      actions:
+        patterns:
+          - "*"

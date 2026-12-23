@@ -1,0 +1,126 @@
+-- Copyright (c) 2026 Oraclizer Labs, Inc.
+-- SPDX-License-Identifier: Apache-2.0
+
+-- | What an operation has to know about the effects in force.
+--
+-- Section 7 has the registry enforce every effect in force and keep effects
+-- from parties that only happen to touch what they restrain. An ordinary
+-- transfer therefore reads no effect. It reads guards: contracts that state
+-- which effects are in force on an account, or on an instrument as a whole,
+-- and what they still have to restrain, without the authority, the order, or
+-- the case behind them. A guard changes in the transaction in which its
+-- effects change, and no transfer or mint runs without the guards of the
+-- instrument and the accounts it touches, so none can get around an effect.
+--
+-- Whoever credits an account reads its guard. The guard of an ordinary account
+-- therefore states of each effect its `commandId`, the outstanding part, and
+-- what it bars, and nothing of what the account holds (section 7,
+-- "Disclosure").
+--
+-- Operations that only read a guard do not get in each other's way. While a
+-- FREEZE has an outstanding part, each credit to its account changes the
+-- guard. Such credits then conflict with each other and with commands on the
+-- account (security consideration 5). Credits under a FREEZE without an amount
+-- change nothing in the guard, so the ledger cannot tell from it what that
+-- FREEZE has marked. The commands that end such a FREEZE rely on the registry.
+module RcpActions.Registry.Guard where
+
+import DA.Action (unless, void)
+import DA.Optional (isNone, isSome)
+
+import Splice.Api.Token.HoldingV2
+import Splice.Api.Token.Regulatory.V1
+
+import RcpActions.Registry.Holding
+import RcpActions.Registry.Names
+import RcpActions.Registry.Restraint
+
+
+-- | An effect that bars ordinary operations and restrains no holding.
+data Bar = Bar with
+    commandId : Text
+      -- ^ The command that created the effect.
+    restriction : Restriction
+      -- ^ What it bars.
+  deriving (Eq, Show, Serializable)
+
+-- | The effects in force on one account or on an instrument as a whole.
+--
+-- Every account has exactly one guard, and so has every instrument.
+template Guard
+  with
+    instrumentId : InstrumentId
+    account : Optional Account
+      -- ^ The account, or `None` for the instrument as a whole.
+    restraints : [Restraint]
+      -- ^ The FREEZE effects of the account, in the order in which their
+      -- commands were applied. The guard of a custody account starts with the
+      -- SEIZE that set it up.
+    bars : [Bar]
+      -- ^ The RESTRICT effects of the account or the instrument. A FREEZE of
+      -- the instrument is listed here too, as a bar on sending and receiving.
+    takenFrom : Optional Account
+      -- ^ For a custody account, the account from which its SEIZE took the
+      -- holdings. It stays on record after that SEIZE has ended, for holdings
+      -- that a RELEASE of another case returns (section 7, "Reversals").
+  where
+    signatory instrumentId.admin
+
+    -- Only the guard of a custody account, which no ordinary operation
+    -- credits, states a quantity that the account holds.
+    ensure case account of
+      Some regular ->
+        isSome regular.owner
+        && isSome takenFrom == isCustodyAccount regular
+        && (isCustodyAccount regular || all (not . isCustody) restraints)
+      None -> null restraints && isNone takenFrom
+
+-- | A guard with its contract id.
+type Guarded = (ContractId Guard, Guard)
+
+-- | Read the guards that the registry supplied for an operation.
+fetchGuards : [ContractId Guard] -> Update [Guarded]
+fetchGuards guardCids = forA guardCids $ \cid -> (cid,) <$> fetch cid
+
+-- | The guard of an account, or of the instrument as a whole, among those
+-- supplied. The operation fails if it is missing.
+guardOf : InstrumentId -> Optional Account -> [Guarded] -> Update Guarded
+guardOf instrumentId account guards = case find matches guards of
+    Some guarded -> pure guarded
+    None -> abort ("no guard was supplied for " <> optional "the instrument" show account)
+  where
+    matches (_, guard) = guard.instrumentId == instrumentId && guard.account == account
+
+-- | Replace a guard, unless nothing has changed.
+updateGuard : Guarded -> Guard -> Update ()
+updateGuard (guardCid, current) updated = unless (updated == current) $ do
+  archive guardCid
+  void $ create updated
+
+-- | A guard without the effect that a command created.
+withoutEffect : Text -> Guard -> Guard
+withoutEffect commandId guard = guard with
+  restraints = filter (\restraint -> restraint.commandId /= commandId) guard.restraints
+  bars = filter (\bar -> bar.commandId /= commandId) guard.bars
+
+-- | Fail if one of the guards bars sending (section 7, RESTRICT and
+-- instrument scope).
+requireSendingAllowed : [Guard] -> Update ()
+requireSendingAllowed guards =
+  assertMsg "an effect in force bars sending" $
+    not (any (\bar -> bar.restriction.send) (concatMap (.bars) guards))
+
+-- | Fail if one of the guards bars receiving (section 7, RESTRICT and
+-- instrument scope).
+requireReceivingAllowed : [Guard] -> Update ()
+requireReceivingAllowed guards =
+  assertMsg "an effect in force bars receiving" $
+    not (any (\bar -> bar.restriction.receive) (concatMap (.bars) guards))
+
+-- | Credit an account. What its FREEZE effects are due of the portions arrives
+-- marked (section 7, "Receiving under a freeze").
+credit : Guarded -> Account -> [Portion] -> Update [ContractId Holding]
+credit guarded@(_, guard) account portions = do
+  let (restraints, arriving) = restrain guard.restraints portions
+  updateGuard guarded (guard with restraints)
+  createHoldings guard.instrumentId account arriving

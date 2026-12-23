@@ -1,0 +1,224 @@
+-- Copyright (c) 2026 Oraclizer Labs, Inc.
+-- SPDX-License-Identifier: Apache-2.0
+
+-- | The parties, accounts, and commands that the tests share.
+module RcpActions.Conformance.Scenario where
+
+import DA.Foldable (forA_)
+import Daml.Script
+
+import Splice.Api.Token.HoldingV2
+import Splice.Api.Token.MetadataV1
+import Splice.Api.Token.Regulatory.V1
+
+import RcpActions.Conformance.RegistryUnderTest
+
+
+-- Parties and accounts
+-----------------------
+
+-- | A registry with one instrument and the parties around it.
+data Scenario = Scenario with
+    registry : Registry
+    instrumentId : InstrumentId
+    court : Party
+      -- ^ An authority that acts on the ledger.
+    regulator : Party
+      -- ^ Another authority that acts on the ledger.
+    alice : Party
+      -- ^ The holder whose holdings most commands act on.
+    bob : Party
+      -- ^ Another holder.
+    custodian : Party
+    treasury : Party
+      -- ^ The party that dispositions credit.
+    auditor : Party
+      -- ^ A party that receives receipts only if a command names it.
+    stranger : Party
+      -- ^ A party that the registry does not accept as an actor.
+
+-- | The parties of a scenario besides the registry.
+partiesOf : Scenario -> [Party]
+partiesOf s =
+  [s.court, s.regulator, s.alice, s.bob, s.custodian, s.treasury, s.auditor, s.stranger]
+
+-- | A registry that supports the given actions and accepts both authorities for
+-- each of them. Alice, Bob, and the treasury have an account each.
+setUp : [RegulatoryAction] -> Script Scenario
+setUp supportedActions = do
+  admin <- allocateParty "registry"
+  court <- allocateParty "court"
+  regulator <- allocateParty "regulator"
+  alice <- allocateParty "alice"
+  bob <- allocateParty "bob"
+  custodian <- allocateParty "custodian"
+  treasury <- allocateParty "treasury"
+  auditor <- allocateParty "auditor"
+  stranger <- allocateParty "stranger"
+  registry <- setUpRegistry admin Policy with
+    instruments = ["BOND"]
+    supportedActions
+    accepted =
+      [ (court, supportedActions, ["court.example"])
+      , (regulator, supportedActions, ["regulator.example"]) ]
+    authorityParties = [("court.example", court), ("regulator.example", regulator)]
+    superior = [("supreme-court.example", "court.example")]
+  let instrumentId = InstrumentId with admin; id = "BOND"
+  forA_ [alice, bob, treasury] $ \owner -> openAccount registry instrumentId (accountOf owner)
+  pure Scenario with ..
+
+-- | The policy of 'setUp' for the court, with further parties accepted for the
+-- actions given to bring the court's orders.
+withAgents : Scenario -> [(Party, [RegulatoryAction])] -> Script Scenario
+withAgents s agents = do
+  registry <- underPolicy s.registry Policy with
+    instruments = [s.instrumentId.id]
+    supportedActions = allActions
+    accepted =
+      (s.court, allActions, ["court.example"]) ::
+      [(agent, actions, ["court.example"]) | (agent, actions) <- agents]
+    authorityParties = [("court.example", s.court)]
+    superior = []
+  pure (s with registry)
+
+allActions : [RegulatoryAction]
+allActions = [RA_Freeze, RA_Seize, RA_Confiscate, RA_Liquidate, RA_Restrict, RA_Recover]
+
+-- | The default account of a party.
+accountOf : Party -> Account
+accountOf owner = Account with owner = Some owner; provider = None; id = ""
+
+-- | The account into which a SEIZE with this `commandId` moves holdings of
+-- the owner of an account (section 7).
+custodyAccountOf : Scenario -> Account -> Text -> Account
+custodyAccountOf s account commandId = Account with
+  owner = account.owner
+  provider = Some s.custodian
+  id = "cip-tbd/custody/" <> commandId
+
+-- | A lock for a purpose outside the CIP, here a vesting period, that Bob
+-- holds until a deadline.
+vestingUntil : Scenario -> Time -> Lock
+vestingUntil s deadline = Lock with
+  holders = [s.bob]
+  expiresAt = Some deadline
+  expiresAfter = None
+  context = Some "vesting"
+
+
+-- Authorities
+--------------
+
+-- | An order of the court, which confirms the transaction itself.
+courtOrder : Scenario -> Authority
+courtOrder s = Authority with
+  party = Some s.court
+  id = "court.example"
+  reference = "order-1"
+
+-- | An order of the regulator, which confirms the transaction itself.
+regulatorOrder : Scenario -> Authority
+regulatorOrder s = Authority with
+  party = Some s.regulator
+  id = "regulator.example"
+  reference = "designation-1"
+
+
+-- Action commands
+------------------
+
+-- | An action of the court on an account, as a case of its own. Fields that
+-- not every action has are empty.
+actionOn : Scenario -> RegulatoryAction -> Text -> Account -> ActionCommand
+actionOn s action commandId account = ActionCommand with
+  commandId
+  action
+  instrumentId = s.instrumentId
+  scope = Scope_Account account
+  amount = None
+  custodian = None
+  destination = None
+  restriction = None
+  caseId = "case-" <> commandId
+  continues = None
+  overrides = []
+  authority = courtOrder s
+  provenance = None
+  observers = []
+  executeBefore = None
+  meta = emptyMetadata
+
+freezeOf : Scenario -> Text -> Account -> Optional Decimal -> ActionCommand
+freezeOf s commandId account amount = (actionOn s RA_Freeze commandId account) with amount
+
+restrictOf : Scenario -> Text -> Account -> Restriction -> ActionCommand
+restrictOf s commandId account restriction = (actionOn s RA_Restrict commandId account) with
+  restriction = Some restriction
+
+seizeOf : Scenario -> Text -> Account -> Decimal -> ActionCommand
+seizeOf s commandId account amount = (actionOn s RA_Seize commandId account) with
+  amount = Some amount
+  custodian = Some s.custodian
+
+-- | A CONFISCATE, LIQUIDATE, or RECOVER in favor of the treasury.
+disposalOf : Scenario -> RegulatoryAction -> Text -> Account -> Decimal -> ActionCommand
+disposalOf s action commandId account amount = (actionOn s action commandId account) with
+  amount = Some amount
+  destination = Some (accountOf s.treasury)
+
+-- | The same command for the instrument as a whole.
+instrumentWide : ActionCommand -> ActionCommand
+instrumentWide command = command with scope = Scope_Instrument
+
+barSending, barReceiving, barBoth : Restriction
+barSending = Restriction with send = True; receive = False
+barReceiving = Restriction with send = False; receive = True
+barBoth = Restriction with send = True; receive = True
+
+
+-- Commands on an effect in force
+---------------------------------
+
+-- | An effect in force with its contract id.
+type InForce = (ContractId RegulatoryEffect, RegulatoryEffectView)
+
+-- | The same command as the next step of the case of an effect. It states no
+-- amount if the effect restrains holdings (section 4).
+continuing : InForce -> ActionCommand -> ActionCommand
+continuing (effectCid, effect) command = command with
+  continues = Some effectCid
+  caseId = effect.caseId
+  amount = if effect.action == RA_Restrict then command.amount else None
+
+-- | The same command with the effects of other cases that it overrides.
+overriding : [InForce] -> ActionCommand -> ActionCommand
+overriding effects command = command with overrides = map fst effects
+
+-- | A reversal that the court orders.
+reversalOf : Scenario -> RegulatoryReversal -> Text -> InForce -> ReversalCommand
+reversalOf s reversal commandId (effectCid, _) = ReversalCommand with
+  commandId
+  reversal
+  effectCid
+  authority = courtOrder s
+  provenance = None
+  observers = []
+  executeBefore = None
+  meta = emptyMetadata
+
+
+-- Commands of either kind
+--------------------------
+
+class IsCommand c where
+  toCommand : c -> RegulatoryCommand
+  -- | The same command under another authority.
+  orderedBy : Authority -> c -> c
+
+instance IsCommand ActionCommand where
+  toCommand = RC_Action
+  orderedBy authority command = command with authority
+
+instance IsCommand ReversalCommand where
+  toCommand = RC_Reversal
+  orderedBy authority command = command with authority

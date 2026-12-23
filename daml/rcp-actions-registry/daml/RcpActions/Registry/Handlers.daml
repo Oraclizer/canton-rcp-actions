@@ -1,0 +1,400 @@
+-- Copyright (c) 2026 Oraclizer Labs, Inc.
+-- SPDX-License-Identifier: Apache-2.0
+
+-- | What each command does to holdings and guards (sections 6 and 7).
+--
+-- A handler takes a command that has met the rules of
+-- "RcpActions.Registry.CommandRules", carries it out, and returns an
+-- `Outcome`. The effect contract and the receipt follow from the outcome in
+-- the same way for all commands, in "RcpActions.Registry.EnforcementRules".
+module RcpActions.Registry.Handlers where
+
+import DA.Action (unless)
+import DA.Foldable (forA_)
+import DA.List (dedup, sort)
+import DA.Optional (fromOptional, isNone)
+
+import Splice.Api.Token.HoldingV2
+import Splice.Api.Token.MetadataV1
+import Splice.Api.Token.Regulatory.V1
+import Splice.Api.Token.TransferEventsV2
+
+import RcpActions.Registry.CommandRules
+import RcpActions.Registry.Effect
+import RcpActions.Registry.Events
+import RcpActions.Registry.Guard
+import RcpActions.Registry.Holding
+import RcpActions.Registry.Names
+import RcpActions.Registry.Restraint
+
+
+-- | A command being carried out.
+data Execution = Execution with
+    step : Step
+    ended : Optional RegistryEffect
+      -- ^ The effect that the command ends, which it names in `continues` or
+      -- `effectCid`.
+    inputHoldingCids : [ContractId Holding]
+    guards : [Guarded]
+      -- ^ The guards that the registry supplied.
+    byRegistry : Bool
+      -- ^ Whether the registry is among the actors.
+    eventLogCid : ContractId EventLog
+
+-- | What a command did, as its receipt and its effect report it (sections 8
+-- and 9).
+data Outcome = Outcome with
+    source : Optional Account
+    destination : Optional Account
+    restrained : Optional Decimal
+    overridden : [RegistryEffect]
+      -- ^ The effects of other cases that the command overrode, as they were
+      -- before it.
+    effect : Optional NewEffect
+
+-- | The part of a new effect that depends on what the command did.
+data NewEffect = NewEffect with
+    amount : Optional Decimal
+    restrained : Optional Decimal
+    custody : Optional Account
+
+-- | Carry out a command.
+handle : Execution -> RegulatoryCommand -> Update Outcome
+handle run command = case command of
+  RC_Action action -> case (action.action, action.scope) of
+    (RA_Freeze, Scope_Account account) -> freeze run account
+    (RA_Freeze, Scope_Instrument) -> bar run Restriction with send = True; receive = True
+    (RA_Restrict, _) | Some restriction <- action.restriction -> bar run restriction
+    (RA_Seize, Scope_Account account) | Some custodian <- action.custodian ->
+      seize run account action.overrides custodian
+    (_, Scope_Account account) | Some destination <- action.destination ->
+      dispose run account action.overrides destination
+    _ -> abort "the command does not meet the rules for its fields"
+  RC_Reversal _ -> case run.ended of
+    Some effect
+      | Scope_Account account <- effect.statement.scope, Some custody <- effect.statement.custody ->
+          release run custody account
+      | Scope_Account account <- effect.statement.scope, effect.statement.action == RA_Freeze ->
+          unfreeze run effect account
+    _ -> unbar run
+
+
+-- FREEZE and UNFREEZE of an account
+------------------------------------
+
+-- | FREEZE of an account: mark the input holdings up to the amount. What they
+-- do not cover stays outstanding. Earlier FREEZE effects with an outstanding
+-- part are served first.
+freeze : Execution -> Account -> Update Outcome
+freeze run account = do
+  guarded@(_, guard) <- guardOf run.step.instrumentId (Some account) run.guards
+  portions <- consumeHoldings run.step.instrumentId account guard.restraints run.inputHoldingCids
+  assertMsg "a FREEZE cannot name a holding that carries another lock"
+    (all (isNone . (.otherLock)) portions)
+  let restraint = Restraint with
+        commandId = run.step.commandId
+        reach = optional Reach_Everything Reach_Amount run.step.amount
+      open = withoutEnded run guard
+      (restraints, result) = restrain (open.restraints ++ [restraint]) portions
+      restrained = markedBy run.step.commandId result <$ run.step.amount
+  requireNothingElseDue run open.restraints restraints
+  rearrange run guarded (open with restraints) account result
+  pure Outcome with
+    source = Some account
+    destination = None
+    restrained
+    overridden = []
+    effect = Some NewEffect with amount = run.step.amount; restrained; custody = None
+
+-- | UNFREEZE of an account: take the effect's mark off every holding that
+-- carries it. FREEZE effects with an outstanding part are due what it releases.
+unfreeze : Execution -> RegistryEffect -> Account -> Update Outcome
+unfreeze run effect account = do
+  guarded@(_, guard) <- guardOf run.step.instrumentId (Some account) run.guards
+  restraint <- restraintOf guard.restraints effect
+  portions <- consumeHoldings run.step.instrumentId account guard.restraints run.inputHoldingCids
+  assertMsg "an input holding does not carry the effect's mark"
+    (all (carries restraint.commandId) portions)
+  case markedNow effect restraint of
+    Some marked -> assertMsg "the input holdings are not all that carry the effect's mark"
+      (total portions == marked)
+    None -> requireRegistryForInputs run
+  let open = withoutEnded run guard
+      (restraints, result) = restrain open.restraints (map (unmark restraint.commandId) portions)
+  rearrange run guarded (open with restraints) account result
+  pure (unchanged (Some account))
+
+-- | Put the input holdings back into their account as the portions given, and
+-- report the change.
+rearrange : Execution -> Guarded -> Guard -> Account -> [Portion] -> Update ()
+rearrange run guarded updated account portions = do
+  updateGuard guarded updated
+  created <- createHoldings run.step.instrumentId account portions
+  reportRearrangement run.eventLogCid run.step.instrumentId (stepMeta run.step) Change with
+    account
+    consumed = run.inputHoldingCids
+    created
+
+
+-- Effects that change no holding
+---------------------------------
+
+-- | RESTRICT, or FREEZE of an instrument as a whole.
+bar : Execution -> Restriction -> Update Outcome
+bar run restriction = do
+  requireNoInputs run
+  let account = scopeAccount run.step.scope
+  guarded@(_, guard) <- guardOf run.step.instrumentId account run.guards
+  let open = withoutEnded run guard
+  updateGuard guarded open with
+    bars = open.bars ++ [Bar with commandId = run.step.commandId; restriction]
+  pure (unchanged account) with
+    effect = Some NewEffect with amount = None; restrained = None; custody = None
+
+-- | UNRESTRICT, or UNFREEZE of an instrument as a whole.
+unbar : Execution -> Update Outcome
+unbar run = do
+  requireNoInputs run
+  let account = scopeAccount run.step.scope
+  guarded@(_, guard) <- guardOf run.step.instrumentId account run.guards
+  updateGuard guarded (withoutEnded run guard)
+  pure (unchanged account)
+
+requireNoInputs : Execution -> Update ()
+requireNoInputs run =
+  assertMsg "the command changes no holding and takes no input holdings" (null run.inputHoldingCids)
+
+
+-- Commands that move holdings
+------------------------------
+
+-- | SEIZE: move holdings into a new custody account. Its guard holds
+-- everything in it under the SEIZE. Another lock on what is taken is set aside
+-- until the RELEASE.
+seize : Execution -> Account -> [ContractId RegulatoryEffect] -> Party -> Update Outcome
+seize run account overrides custodian = do
+  debited <- debit run account overrides
+  requireMoved debited
+  let custody = Account with
+        owner = account.owner
+        provider = Some custodian
+        id = custodyIdPrefix <> run.step.commandId
+      restraint = Restraint with commandId = run.step.commandId; reach = Reach_Custody 0.0
+      (_, held) = restrain [restraint] (joinAlike (map withoutMarks debited.taken))
+      amount = Some (total held)
+  create Guard with
+    instrumentId = run.step.instrumentId
+    account = Some custody
+    restraints = [restraint]
+    bars = []
+    takenFrom = Some account
+  created <- createHoldings run.step.instrumentId custody held
+  reportDebit run account debited custody created
+  pure Outcome with
+    source = Some account
+    destination = Some custody
+    restrained = movedUnderEffect run debited
+    overridden = debited.overridden
+    effect = Some NewEffect with amount; restrained = amount; custody = Some custody
+
+-- | CONFISCATE, LIQUIDATE, or RECOVER: move holdings from the account or, if
+-- the command continues a custody, from the custody account to the destination.
+-- They arrive without any other lock that they had, and unmarked unless a
+-- FREEZE restrains them on arrival (section 7).
+dispose : Execution -> Account -> [ContractId RegulatoryEffect] -> Account -> Update Outcome
+dispose run account overrides destination = do
+  let source = fromOptional account (run.ended >>= \effect -> effect.statement.custody)
+  debited <- debit run source overrides
+  requireMoved debited
+  created <- if destination == burnAccount
+    then pure []
+    else creditTo run destination [unencumbered (total debited.taken)]
+  reportDebit run source debited destination created
+  pure Outcome with
+    source = Some source
+    destination = Some destination
+    restrained = movedUnderEffect run debited
+    overridden = debited.overridden
+    effect = None
+
+-- | RELEASE: return the custody holdings to the account they were taken from,
+-- with the other locks that they had there. A custody that commands of other
+-- cases have emptied is only closed.
+release : Execution -> Account -> Account -> Update Outcome
+release run custody account = do
+  debited <- debit run custody []
+  destination <- if null debited.taken
+    then pure account
+    else do
+      destination <- throughEndedCustody run account
+      created <- creditTo run destination (joinAlike (map withoutMarks debited.taken))
+      reportDebit run custody debited destination created
+      pure destination
+  pure (unchanged (Some custody)) with destination = Some destination
+
+-- | The account that receives what a RELEASE returns to an account: that
+-- account itself or, if it is a custody account whose SEIZE has ended, the
+-- account from which that SEIZE took the holdings (section 7, "Reversals").
+throughEndedCustody : Execution -> Account -> Update Account
+throughEndedCustody run account = do
+  (_, guard) <- guardOf run.step.instrumentId (Some account) run.guards
+  case guard.takenFrom of
+    Some origin | not (any isCustody guard.restraints) -> throughEndedCustody run origin
+    _ -> pure account
+
+-- | What a command took out of an account.
+data Debit = Debit with
+    taken : [Portion]
+    change : [ContractId Holding]
+      -- ^ The rest of the input holdings, returned to the account.
+    overridden : [RegistryEffect]
+      -- ^ The effects of other cases that restrained what was taken.
+
+-- | Take holdings out of an account for a command that moves them.
+--
+-- The input holdings are first put under the effects in force, so that each
+-- FREEZE has what it is due of them, and the command then acts on the result.
+-- The effects of other cases that restrain what it takes have to be those in
+-- `overrides`, no fewer and no more. Each of them is recreated with what it
+-- restrains afterwards, after it has regained what it can from the rest of the
+-- input holdings (section 6).
+debit : Execution -> Account -> [ContractId RegulatoryEffect] -> Update Debit
+debit run account overrides = do
+  guarded@(_, guard) <- guardOf run.step.instrumentId (Some account) run.guards
+  portions <- consumeHoldings run.step.instrumentId account guard.restraints run.inputHoldingCids
+  (served, taken, left) <- selectParts run guard.restraints portions
+
+  overridden <- forA overrides (fetchEffect run.step.instrumentId.admin)
+  let overriddenIds = map (\(_, effect) -> effect.statement.commandId) overridden
+      restrainers = dedup (concatMap (.restrainers) taken)
+      ofOtherCases = filter (\commandId -> Some commandId /= endedId run) restrainers
+  assertMsg "the overrides are not exactly the effects of other cases that restrain what the command moves"
+    (sort overriddenIds == sort ofOtherCases)
+
+  let open = withoutEnded run (guard with restraints = served)
+      (restraints, change) =
+        restrain (withdraw (map (.portion) taken) open.restraints) (map (.portion) left)
+      updated = open with restraints
+  requireNothingElseDue run open.restraints restraints
+  forA_ overridden (restate updated)
+  updateGuard guarded (settled overriddenIds updated)
+  changeCids <- createHoldings run.step.instrumentId account change
+  pure Debit with
+    taken = map (.portion) taken
+    change = changeCids
+    overridden = map snd overridden
+
+-- | Fail if a SEIZE or a disposition moves nothing, which happens if the effect
+-- that it continues restrains no holding (section 6).
+requireMoved : Debit -> Update ()
+requireMoved debited =
+  assertMsg "the effect that the command continues restrains no holding" (not (null debited.taken))
+
+-- | Put the input holdings under the restraints of their account, and split
+-- them into what the command moves and what it leaves. It moves the amount that
+-- it states or, if it ends a FREEZE or a custody, everything that the effect
+-- restrains (section 6). The restraints returned are those with the input
+-- holdings under them.
+--
+-- The restraints show whether the input holdings include all that carry the
+-- effect's mark, except for a FREEZE without an amount. Whether the account
+-- holds anything else that a FREEZE restrains and that is not marked yet, only
+-- the registry knows. Where that can be, it has to be among the actors.
+selectParts : Execution -> [Restraint] -> [Portion] -> Update ([Restraint], [Part], [Part])
+selectParts run restraints portions = case (run.ended, run.step.amount) of
+    -- Of a holding that is restrained in part, the part that fewer effects
+    -- restrain goes first, so that no effect is overridden without need.
+    (_, Some amount) -> case takeAmount amount (concatMap reverse inputs) of
+      Some (taken, left) -> pure (served, taken, left)
+      None -> abort "the input holdings total less than the amount"
+    -- What an earlier FREEZE is due of the input holdings stays in the account.
+    (Some effect, None) -> do
+      restraint <- restraintOf restraints effect
+      marked <- markedNow effect <$> restraintOf served effect
+      let (taken, left) = partition (elem restraint.commandId . (.restrainers)) (concat inputs)
+      assertMsg "an input holding is not restrained by the effect that the command ends"
+        (all (elem restraint.commandId . restrainersOf restraints) portions)
+      assertMsg "the input holdings are not all that the effect restrains"
+        (optional True (== markedBy restraint.commandId (map (.portion) taken)) marked)
+      unless (onlyMarked restraint) $ requireRegistryForInputs run
+      pure (served, taken, left)
+    (None, None) -> abort "the command states no amount"
+  where
+    (served, inputs) = partsOf restraints portions
+
+    -- Whether an effect restrains nothing but holdings that carry its mark.
+    onlyMarked restraint = case restraint.reach of
+      Reach_Amount outstanding -> outstanding == 0.0
+      Reach_Everything -> False
+      Reach_Custody _ -> True
+
+-- | Fail if the registry is not among the actors of a command that ends a
+-- FREEZE and whose input holdings the ledger cannot tell to be complete.
+requireRegistryForInputs : Execution -> Update ()
+requireRegistryForInputs run =
+  assertMsg "only the registry can tell that the input holdings are all that the FREEZE restrains"
+    run.byRegistry
+
+-- | Fail if a command leaves more of a FREEZE outstanding than there was and
+-- the registry is not among its actors. The restraints are those before and
+-- after the command.
+--
+-- A FREEZE restrains its outstanding part from whatever else the account holds
+-- (section 7). That there is nothing else, only the registry can tell. As an
+-- actor it answers for it that the command names the holdings that are free,
+-- so that the receipt and the effect state what the FREEZE restrains.
+requireNothingElseDue : Execution -> [Restraint] -> [Restraint] -> Update ()
+requireNothingElseDue run before after =
+    assertMsg "only the registry can tell that the account holds nothing else for the outstanding part of a FREEZE"
+      (run.byRegistry || all (not . isLeftWithMore) after)
+  where
+    isLeftWithMore restraint =
+      outstandingOf restraint.commandId after > outstandingOf restraint.commandId before
+
+-- | Credit an account with what a command took from another.
+creditTo : Execution -> Account -> [Portion] -> Update [ContractId Holding]
+creditTo run account portions = do
+  guarded <- guardOf run.step.instrumentId (Some account) run.guards
+  credit guarded account portions
+
+-- | Report the move of what a command took from one account to another.
+reportDebit : Execution -> Account -> Debit -> Account -> [ContractId Holding] -> Update ()
+reportDebit run source debited destination created =
+  reportMovement run.eventLogCid run.step.instrumentId (stepMeta run.step) Movement with
+    legId = run.step.commandId
+    amount = total debited.taken
+    from = Change with account = source; consumed = run.inputHoldingCids; created = debited.change
+    to = Change with account = destination; consumed = []; created
+    legMeta = emptyMetadata
+
+-- | What the receipt of a command that moves holdings gives as `restrained`:
+-- the quantity moved if the command continues a FREEZE or a custody, which
+-- states no amount (section 9).
+movedUnderEffect : Execution -> Debit -> Optional Decimal
+movedUnderEffect run debited =
+  if isNone run.step.amount then Some (total debited.taken) else None
+
+
+-- Shared parts
+---------------
+
+-- | The `commandId` of the effect that the command ends.
+endedId : Execution -> Optional Text
+endedId run = fmap (\effect -> effect.statement.commandId) run.ended
+
+-- | A guard without the effect that the command ends.
+withoutEnded : Execution -> Guard -> Guard
+withoutEnded run guard = optional guard (`withoutEffect` guard) (endedId run)
+
+-- | The outcome of a command that names an account and moves nothing.
+unchanged : Optional Account -> Outcome
+unchanged source = Outcome with
+  source
+  destination = None
+  restrained = None
+  overridden = []
+  effect = None
+
+-- | Event log metadata of the holding changes that a command causes.
+stepMeta : Step -> Metadata
+stepMeta step = commandMeta step.commandId step.kind step.caseId

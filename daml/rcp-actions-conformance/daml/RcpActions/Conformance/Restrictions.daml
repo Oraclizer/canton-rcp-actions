@@ -1,0 +1,198 @@
+-- Copyright (c) 2026 Oraclizer Labs, Inc.
+-- SPDX-License-Identifier: Apache-2.0
+
+-- | RESTRICT, and effects on an instrument as a whole (section 7).
+module RcpActions.Conformance.Restrictions where
+
+import DA.Assert ((===))
+import DA.Foldable (forA_)
+import Daml.Script
+
+import Splice.Api.Token.HoldingV2
+import Splice.Api.Token.Regulatory.V1
+
+import RcpActions.Conformance.Harness
+import RcpActions.Conformance.RegistryUnderTest
+import RcpActions.Conformance.Scenario
+import RcpActions.Conformance.Violation
+
+
+-- | A RESTRICT on sending bars every transfer from the account and none to it.
+-- UNRESTRICT ends it.
+test_restrictOnSendingBarsTransfersFromTheAccount : Script ()
+test_restrictOnSendingBarsTransfersFromTheAccount = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+      bob = accountOf s.bob
+  held <- mint s alice 50.0
+  others <- mint s bob 50.0
+  applied <- byCourt s (restrictOf s "A" alice barSending) []
+  -- The holdings of the account are not changed.
+  length applied.events === 0
+  contentsOf s alice `yields` [(50.0, [])]
+
+  rejectsTransfer s SendingBarred alice bob 10.0 held
+  rejectsTransfer s SendingBarred alice alice 10.0 held
+  transferFrom s bob alice 10.0 others
+  contentsOf s alice `yields` [(50.0, []), (10.0, [])]
+
+  restriction <- effectOf s "A"
+  byCourt s (reversalOf s RR_Unrestrict "undo-A" restriction) []
+  transferFrom s alice bob 10.0 held
+  commandsInForce s `yields` []
+
+-- | A RESTRICT on receiving bars every transfer to the account and none from
+-- it. Issuing holdings to the account is barred as well.
+test_restrictOnReceivingBarsTransfersToTheAccount : Script ()
+test_restrictOnReceivingBarsTransfersToTheAccount = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+      bob = accountOf s.bob
+  held <- mint s alice 50.0
+  others <- mint s bob 50.0
+  byCourt s (restrictOf s "A" alice barReceiving) []
+  rejectsTransfer s ReceivingBarred bob alice 10.0 others
+  issue <- issuance s.registry s.instrumentId alice 10.0 None
+  mustFail ReceivingBarred (actAs s.registry.admin) issue
+  transferFrom s alice bob 10.0 held
+  balanceOf s alice `yields` 40.0
+
+-- | Two RESTRICT effects of different cases are in force side by side. Ending
+-- one of them leaves the other.
+test_restrictionsOfDifferentCasesAddUp : Script ()
+test_restrictionsOfDifferentCasesAddUp = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+      bob = accountOf s.bob
+  held <- mint s alice 50.0
+  byCourt s (restrictOf s "A" alice barSending) []
+  byRegulator s (restrictOf s "B" alice barBoth) []
+  restriction <- effectOf s "A"
+  byCourt s (reversalOf s RR_Unrestrict "undo-A" restriction) []
+  rejectsTransfer s SendingBarred alice bob 10.0 held
+  commandsInForce s `yields` ["B"]
+
+-- | A FREEZE that continues a RESTRICT ends it: the account can receive again,
+-- and what it holds is restrained.
+test_freezeReplacesTheRestrictionThatItContinues : Script ()
+test_freezeReplacesTheRestrictionThatItContinues = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+      bob = accountOf s.bob
+  held <- mint s alice 50.0
+  others <- mint s bob 50.0
+  byCourt s (restrictOf s "A" alice barReceiving) []
+  restriction <- effectOf s "A"
+  byCourtWithRegistry s (continuing restriction (freezeOf s "B" alice (Some 60.0))) held
+  commandsInForce s `yields` ["B"]
+  transferFrom s bob alice 30.0 others
+  contentsOf s alice `yields` [(50.0, ["B"]), (20.0, []), (10.0, ["B"])]
+
+-- | A CONFISCATE that continues a RESTRICT ends it, too. What the account has
+-- left can move again.
+test_confiscationEndsTheRestrictionThatItContinues : Script ()
+test_confiscationEndsTheRestrictionThatItContinues = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+      bob = accountOf s.bob
+  held <- mint s alice 50.0
+  byCourt s (restrictOf s "A" alice barBoth) []
+  restriction <- effectOf s "A"
+  byCourt s (continuing restriction (disposalOf s RA_Confiscate "B" alice 10.0)) held
+  commandsInForce s `yields` []
+  transferFrom s alice bob 5.0 =<< holdingsUnmarked s alice
+  mint s alice 5.0
+  pure ()
+
+-- | A RESTRICT on the instrument continues into a FREEZE of the instrument,
+-- which takes its place. The FREEZE ends by its UNFREEZE only, and then nothing
+-- is barred any more.
+test_instrumentRestrictionContinuesIntoAnInstrumentFreeze : Script ()
+test_instrumentRestrictionContinuesIntoAnInstrumentFreeze = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+      bob = accountOf s.bob
+  held <- mint s alice 50.0
+  byCourt s (instrumentWide (restrictOf s "A" alice barSending)) []
+  restriction <- effectOf s "A"
+  byCourt s (continuing restriction (instrumentWide (freezeOf s "B" alice None))) []
+  commandsInForce s `yields` ["B"]
+  rejectsTransfer s SendingBarred alice bob 5.0 held
+
+  freeze <- effectOf s "B"
+  rejects s InvalidSubject [s.court] (continuing freeze (instrumentWide (seizeOf s "C" alice 1.0))) []
+  rejects s ForeignSubject [s.court] (continuing freeze (seizeOf s "C" alice 1.0)) held
+  byCourt s (reversalOf s RR_Unfreeze "undo-B" freeze) []
+  transferFrom s alice bob 5.0 held
+  pure ()
+
+-- | While an instrument is frozen as a whole, nothing of it moves, whatever the
+-- account. Its holdings are not changed.
+test_instrumentFreezeBarsEveryTransfer : Script ()
+test_instrumentFreezeBarsEveryTransfer = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+      bob = accountOf s.bob
+  held <- mint s alice 50.0
+  others <- mint s bob 50.0
+  applied <- byCourt s (instrumentWide (freezeOf s "A" alice None)) []
+  (applied.receipt.scope, applied.receipt.source) === (Scope_Instrument, None)
+  rejectsTransfer s SendingBarred alice bob 10.0 held
+  rejectsTransfer s SendingBarred bob alice 10.0 others
+  issue <- issuance s.registry s.instrumentId alice 10.0 None
+  mustFail ReceivingBarred (actAs s.registry.admin) issue
+  contentsOf s alice `yields` [(50.0, [])]
+
+  freeze <- effectOf s "A"
+  byCourt s (reversalOf s RR_Unfreeze "undo-A" freeze) []
+  transferFrom s alice bob 10.0 held
+  pure ()
+
+-- | A RESTRICT on the instrument bars transfers whether it bars sending or
+-- receiving, because every transfer does both. An issue only delivers.
+test_instrumentRestrictionBarsSendingOrReceiving : Script ()
+test_instrumentRestrictionBarsSendingOrReceiving = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+      bob = accountOf s.bob
+  held <- mint s alice 50.0
+  byCourt s (instrumentWide (restrictOf s "A" alice barSending)) []
+  rejectsTransfer s SendingBarred alice bob 10.0 held
+  mint s bob 5.0
+  sending <- effectOf s "A"
+  byCourt s (reversalOf s RR_Unrestrict "undo-A" sending) []
+
+  byCourt s (instrumentWide (restrictOf s "B" alice barReceiving)) []
+  rejectsTransfer s ReceivingBarred alice bob 10.0 held
+  receiving <- effectOf s "B"
+  byCourt s (reversalOf s RR_Unrestrict "undo-B" receiving) []
+  transferFrom s alice bob 10.0 held
+  pure ()
+
+-- | Effects on one instrument leave the others alone.
+test_effectsReachOneInstrumentOnly : Script ()
+test_effectsReachOneInstrumentOnly = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+      bob = accountOf s.bob
+      share = InstrumentId with admin = s.registry.admin; id = "SHARE"
+      other = s with instrumentId = share
+  openInstrument s.registry share
+  forA_ [alice, bob] (openAccount s.registry share)
+  held <- mint other alice 50.0
+  byCourt s (instrumentWide (freezeOf s "A" alice None)) []
+  byCourt s (freezeOf s "B" alice None) []
+  transferFrom other alice bob 10.0 held
+  balanceOf other bob `yields` 10.0
+
+-- | A command that changes no holding takes no input holdings.
+test_commandsThatChangeNoHoldingTakeNoInputs : Script ()
+test_commandsThatChangeNoHoldingTakeNoInputs = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+  held <- mint s alice 50.0
+  rejects s UnexpectedInputs [s.court] (restrictOf s "A" alice barSending) held
+  rejects s UnexpectedInputs [s.court] (instrumentWide (freezeOf s "A" alice None)) held
+  byCourt s (restrictOf s "A" alice barSending) []
+  restriction <- effectOf s "A"
+  rejects s UnexpectedInputs [s.court] (reversalOf s RR_Unrestrict "undo-A" restriction) held

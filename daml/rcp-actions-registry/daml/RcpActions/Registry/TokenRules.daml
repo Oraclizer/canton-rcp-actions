@@ -1,0 +1,255 @@
+-- Copyright (c) 2026 Oraclizer Labs, Inc.
+-- SPDX-License-Identifier: Apache-2.0
+
+-- | The ordinary operations of this registry: transfers by owners, and the
+-- registry's own upkeep of accounts and holdings.
+--
+-- Every operation checks and serves the effects in force through the guards it
+-- needs. The commands of the CIP are in "RcpActions.Registry.EnforcementRules".
+module RcpActions.Registry.TokenRules where
+
+import DA.Assert (assertDeadlineExceeded, assertWithinDeadline)
+import DA.Foldable (forA_)
+import DA.List (sort)
+import DA.Optional (isNone, isSome)
+
+import Splice.Api.Token.HoldingV2
+import Splice.Api.Token.MetadataV1
+import Splice.Api.Token.TransferEventsV2
+import Splice.Api.Token.TransferInstructionV2
+
+import RcpActions.Registry.Context
+import RcpActions.Registry.Events
+import RcpActions.Registry.Guard
+import RcpActions.Registry.Holding
+import RcpActions.Registry.Names
+import RcpActions.Registry.Restraint
+import RcpActions.Registry.UnusedIds
+
+
+-- | The registry's rules for ordinary operations.
+template TokenRules
+  with
+    admin : Party
+  where
+    signatory admin
+
+    interface instance TransferFactory for TokenRules where
+      view = TransferFactoryView with admin; meta = emptyMetadata
+
+      transferFactory_transferExtraObservers arg = accountParties arg.transfer.sender
+
+      transferFactory_transferImpl self arg =
+        completeTransfer admin (coerceInterfaceContractId self) arg
+
+      transferFactory_publicFetchImpl _self _arg =
+        pure (view (toInterface @TransferFactory this))
+
+    interface instance EventLog for TokenRules where
+      view = EventLogView with admin; meta = emptyMetadata
+
+      eventLog_holdingsChangeImpl _self arg = acceptReport admin arg
+
+    nonconsuming choice TokenRules_CreateGuard : TokenRules_CreateGuardResult
+      -- ^ Open an account for an instrument or, without an account, set up the
+      -- instrument itself. Neither can be done twice, so there is no second
+      -- guard that would not list the effects in force.
+      with
+        instrument : Text
+          -- ^ The identifier of the instrument.
+        account : Optional Account
+        unusedIdsCid : ContractId UnusedIds
+          -- ^ The unused ids of guards among which this one falls.
+      controller admin
+      do
+        assertMsg "only a SEIZE sets up a custody account"
+          (optional True (not . isCustodyAccount) account)
+        useId admin IdKind_Guard (show (instrument, account)) unusedIdsCid
+        guardCid <- create Guard with
+          instrumentId = InstrumentId with admin; id = instrument
+          account
+          restraints = []
+          bars = []
+          takenFrom = None
+        pure TokenRules_CreateGuardResult with guardCid
+
+    nonconsuming choice TokenRules_Mint : TokenRules_MintResult
+      -- ^ Issue a quantity to an account. An effect that bars receiving bars a
+      -- mint, and a FREEZE takes what it is due of it, as with any receipt.
+      with
+        instrumentId : InstrumentId
+        account : Account
+        amount : Decimal
+        lock : Optional Lock
+          -- ^ A lock with a purpose outside the CIP, such as a vesting period.
+          -- It has a deadline, since nothing else ends it here. The deadline is
+          -- absolute, because a relative one would restart whenever the
+          -- holding is recreated (section 7).
+        guardCids : [ContractId Guard]
+          -- ^ The guards of the instrument and of the account.
+      controller admin
+      do
+        guards <- fetchGuards guardCids
+        (_, instrumentGuard) <- guardOf instrumentId None guards
+        guarded@(_, guard) <- guardOf instrumentId (Some account) guards
+        requireReceivingAllowed [instrumentGuard, guard]
+        requireOrdinaryReceiver account
+        let portion = (unencumbered amount) with otherLock = lock
+        assertMsg "the lock has a relative deadline" (optional True (isNone . (.expiresAfter)) lock)
+        assertMsg "the lock has no deadline" (optional True (isSome . (.expiresAt)) lock)
+        assertMsg "a holding that a FREEZE restrains on arrival has no room for another lock"
+          (isNone lock || null (restrainersOf guard.restraints portion))
+        created <- credit guarded account [portion]
+        reportMovement (toInterfaceContractId self) instrumentId (reasonMeta "mint") Movement with
+          legId = "mint"
+          amount
+          from = Change with account = mintAccount; consumed = []; created = []
+          to = Change with account; consumed = []; created
+          legMeta = emptyMetadata
+        pure TokenRules_MintResult with holdingCids = created
+
+    nonconsuming choice TokenRules_MarkHoldings : TokenRules_MarkHoldingsResult
+      -- ^ Have holdings carry the marks of the FREEZE effects that restrain
+      -- them, and no others. It serves holdings that a FREEZE did not name when
+      -- it was applied, holdings whose other lock has ended since (section 7),
+      -- and holdings that reached the account too late to be named by the
+      -- command that ended a FREEZE without an amount.
+      with
+        instrumentId : InstrumentId
+        account : Account
+        holdingCids : [ContractId Holding]
+        guardCid : ContractId Guard
+          -- ^ The guard of the account.
+      controller admin
+      do
+        guards <- fetchGuards [guardCid]
+        guarded@(_, guard) <- guardOf instrumentId (Some account) guards
+        present <- forA holdingCids $ \cid -> do
+          holding <- fetch (fromInterfaceContractId @RegistryHolding cid)
+          pure holding.portion.marks
+        portions <- consumeHoldings instrumentId account guard.restraints holdingCids
+        assertMsg "a holding carries another lock" (all (isNone . (.otherLock)) portions)
+        assertMsg "a holding already carries the marks of the effects that restrain it, and no others" $
+          all (uncurry (/=)) (zip present (map (restrainersOf guard.restraints) portions))
+        let (restraints, marked) = restrain guard.restraints portions
+        updateGuard guarded (guard with restraints)
+        created <- createHoldings instrumentId account marked
+        reportRearrangement (toInterfaceContractId self) instrumentId (reasonMeta "marks brought up to date")
+          Change with account; consumed = holdingCids; created
+        pure TokenRules_MarkHoldingsResult with holdingCids = created
+
+    nonconsuming choice TokenRules_MergeHoldings : TokenRules_MergeHoldingsResult
+      -- ^ Merge holdings that carry the same marks. The owner cannot merge them
+      -- by a transfer, and the command that ends their effect has to name each
+      -- of them. The merged holding keeps their marks, so the effects restrain
+      -- the same quantity as before (section 7, "Receiving under a freeze").
+      with
+        instrumentId : InstrumentId
+        account : Account
+        holdingCids : [ContractId Holding]
+        guardCid : ContractId Guard
+          -- ^ The guard of the account.
+      controller admin
+      do
+        guards <- fetchGuards [guardCid]
+        (_, guard) <- guardOf instrumentId (Some account) guards
+        portions <- consumeHoldings instrumentId account guard.restraints holdingCids
+        portion <- case joinAlike [portion with marks = sort portion.marks | portion <- portions] of
+          [merged] | length portions > 1 && not (null merged.marks) -> pure merged
+          _ -> abort "the holdings are not several that carry the same marks"
+        created <- toInterfaceContractId <$> create RegistryHolding with instrumentId; account; portion
+        reportRearrangement (toInterfaceContractId self) instrumentId (reasonMeta "merged under the same marks")
+          Change with account; consumed = holdingCids; created = [created]
+        pure TokenRules_MergeHoldingsResult with holdingCid = created
+
+data TokenRules_CreateGuardResult = TokenRules_CreateGuardResult with
+    guardCid : ContractId Guard
+  deriving (Eq, Show, Serializable)
+
+data TokenRules_MintResult = TokenRules_MintResult with
+    holdingCids : [ContractId Holding]
+      -- ^ The issued holdings. There are several if a FREEZE is due a part.
+  deriving (Eq, Show, Serializable)
+
+data TokenRules_MarkHoldingsResult = TokenRules_MarkHoldingsResult with
+    holdingCids : [ContractId Holding]
+      -- ^ The holdings that replace those named.
+  deriving (Eq, Show, Serializable)
+
+data TokenRules_MergeHoldingsResult = TokenRules_MergeHoldingsResult with
+    holdingCid : ContractId Holding
+      -- ^ The merged holding.
+  deriving (Eq, Show, Serializable)
+
+-- | Carry out a transfer in one step, on the authority of the owner of the
+-- account it leaves. The receiver has no say in it.
+--
+-- The transfer is checked against time bounds and does not read the time, which
+-- would leave little time between preparing and submitting it. It stays valid
+-- until its `executeBefore`, unless a holding or a guard it names is replaced
+-- before (security consideration 5). Credits to an account replace its guard
+-- only while a FREEZE of the account has an outstanding part.
+completeTransfer
+  : Party -> ContractId EventLog -> TransferFactory_Transfer -> Update TransferInstructionResult
+completeTransfer admin eventLogCid arg = do
+  let transfer = arg.transfer
+      instrumentId = transfer.instrumentId
+  assertDeadlineExceeded "transfer.requestedAt" transfer.requestedAt
+  assertWithinDeadline "transfer.executeBefore" transfer.executeBefore
+  forA_ (transferRules admin arg) (uncurry assertMsg)
+  requireOrdinaryReceiver transfer.receiver
+
+  guards <- fetchGuards (fromContext arg.extraArgs.context).guardCids
+  (_, instrumentGuard) <- guardOf instrumentId None guards
+  (_, senderGuard) <- guardOf instrumentId (Some transfer.sender) guards
+  receiver@(_, receiverGuard) <- guardOf instrumentId (Some transfer.receiver) guards
+  requireSendingAllowed [instrumentGuard, senderGuard]
+  requireReceivingAllowed [instrumentGuard, receiverGuard]
+
+  portions <- consumeHoldings instrumentId transfer.sender senderGuard.restraints
+    transfer.inputHoldingCids
+  assertMsg "an effect in force restrains an input holding" $
+    all (null . restrainersOf senderGuard.restraints) portions
+  assertMsg "an input holding is locked" (all (isNone . (.otherLock)) portions)
+  let change = total portions - transfer.amount
+  assertMsg "the input holdings total less than the amount" (change >= 0.0)
+
+  senderChangeCids <- createHoldings instrumentId transfer.sender
+    [unencumbered change | change > 0.0]
+  receiverHoldingCids <- credit receiver transfer.receiver [unencumbered transfer.amount]
+  reportMovement eventLogCid instrumentId emptyMetadata Movement with
+    legId = ""
+    amount = transfer.amount
+    from = Change with
+      account = transfer.sender
+      consumed = transfer.inputHoldingCids
+      created = senderChangeCids
+    to = Change with
+      account = transfer.receiver
+      consumed = []
+      created = receiverHoldingCids
+    legMeta = transfer.meta
+  pure TransferInstructionResult with
+    output = TransferInstructionResult_Completed with receiverHoldingCids
+    senderChangeCids
+    meta = emptyMetadata
+
+-- | What a transfer has to meet whatever the state of the accounts, each with
+-- the complaint if it does not.
+transferRules : Party -> TransferFactory_Transfer -> [(Text, Bool)]
+transferRules admin arg =
+  [ ( "the registry does not administer the instrument"
+    , arg.transfer.instrumentId.admin == admin )
+  , ( "the amount is not positive"
+    , arg.transfer.amount > 0.0 )
+  , ( "the owner of the sending account is not among the actors"
+    , optional False (`elem` arg.actors) arg.transfer.sender.owner )
+  , ( "an actor is not a party of the sending account"
+    , all (`elem` accountParties arg.transfer.sender) arg.actors )
+  ]
+
+-- | Fail if an account receives holdings only through commands: a custody
+-- account holds what a SEIZE took and nothing else (section 7).
+requireOrdinaryReceiver : Account -> Update ()
+requireOrdinaryReceiver account =
+  assertMsg "a custody account receives holdings only through commands" (not (isCustodyAccount account))

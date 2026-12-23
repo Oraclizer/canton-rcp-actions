@@ -1,0 +1,139 @@
+-- Copyright (c) 2026 Oraclizer Labs, Inc.
+-- SPDX-License-Identifier: Apache-2.0
+
+-- | Why a submission is rejected, in the terms of the CIP.
+--
+-- A test of a rejection names the violation it expects, so that it cannot pass
+-- because the submission failed for an unrelated reason.
+module RcpActions.Conformance.Violation where
+
+
+data Violation
+  -- Fields of a command (section 4)
+  = MalformedCommandId
+  | MalformedCaseId
+  | MalformedProvenance
+  | DeadlinePassed
+  | ForeignInstrument
+    -- ^ The registry does not administer the instrument.
+  | InvalidSubject
+    -- ^ The account in scope is a special account, or the scope does not suit the action.
+  | InvalidAmount
+  | MisplacedCustodian
+    -- ^ A custodian is missing for SEIZE or named for another action. The
+    -- other misplaced fields are meant in the same way.
+  | HolderAsCustodian
+    -- ^ The custodian of a SEIZE is the holder.
+  | MisplacedDestination
+  | InvalidDestination
+  | MisplacedRestriction
+  | EmptyRestriction
+  | MisplacedOverrides
+  | OwnEffectOverridden
+    -- ^ A command lists the effect that it continues among its overrides.
+
+  -- Actors, authority, and ids (section 5)
+  | UncoveredInstrument
+    -- ^ The factory is not the one for the instrument.
+  | UnsupportedAction
+  | UnacceptedActor
+  | AbsentAuthority
+    -- ^ The authority's party is not among the actors.
+  | ForeignAuthorityParty
+    -- ^ The party named as the authority's is not the authority's own.
+  | UnentitledAuthority
+    -- ^ The authority may not end what another authority has ordered.
+  | ReusedId
+  | ForeignRecord
+    -- ^ The record against which an id is checked is not the registry's for it.
+  | ForeignEffect
+    -- ^ The effect that a command names is not one of the registry.
+  | InputsWithoutContext
+    -- ^ A command that is left to the registry names input holdings.
+  | MissingGuard
+    -- ^ The contract with the state of an account or the instrument, which the
+    -- registry supplies, is left out.
+  | MissingRecord
+    -- ^ The record against which an id is checked is left out.
+  | StaleEffects
+    -- ^ An instruction is completed against other effects than those it names.
+  | ForeignRules
+    -- ^ An instruction is completed under the rules of another registry.
+  | ForeignWithdrawal
+    -- ^ An instruction is withdrawn by a party that is not one of its actors.
+
+  -- Cases and transitions (section 6)
+  | UnlistedTransition
+  | ForeignCaseId
+  | ForeignSubject
+  | IncompleteInputs
+    -- ^ The input holdings are not all that the effect restrains.
+  | UnrelatedInput
+    -- ^ An input holding is not restrained by the effect that the command ends.
+  | UnverifiableInputs
+    -- ^ Only the registry can tell whether the input holdings are complete.
+  | UnverifiableOutstandingPart
+    -- ^ A command leaves more of a FREEZE outstanding, and only the registry
+    -- can tell whether the account has something else for it.
+  | NothingRestrained
+  | UncoveredAmount
+    -- ^ The input holdings total less than the amount.
+  | WrongOverrides
+    -- ^ The overrides are not exactly the effects of other cases that restrain
+    -- what the command moves.
+
+  -- Transfers and effects (section 7)
+  | UnauthorizedTransfer
+    -- ^ The actors of a transfer are not entitled to it.
+  | ForeignHolding
+    -- ^ An input holding is not one of the account that the command acts on.
+  | HoldingOfAnotherInstrument
+  | RestrainedHolding
+  | LockedHolding
+  | OtherLockNamed
+    -- ^ A FREEZE names a holding that carries another lock.
+  | UnmarkedInput
+    -- ^ An UNFREEZE names a holding that does not carry the effect's mark.
+  | IncompleteMarkedInputs
+    -- ^ The input holdings of an UNFREEZE are not all that carry the mark.
+  | UnexpectedInputs
+    -- ^ A command that changes no holding names input holdings.
+  | SendingBarred
+  | ReceivingBarred
+  | CustodyAccountCredited
+
+  -- Ordinary operations
+  | InvalidTransferAmount
+  | UnrequestedTransfer
+    -- ^ The transfer is carried out before the time at which it was requested.
+  | ExpiredTransfer
+  | ForeignTransferActor
+    -- ^ An actor of a transfer is not a party of the sending account.
+  | RelativeLock
+    -- ^ A holding is issued with a lock whose deadline is relative.
+  | EndlessLock
+    -- ^ A holding is issued with a lock that never ends.
+  | LockUnderAFreeze
+    -- ^ A holding is issued with a lock into an account whose FREEZE restrains it.
+  | CustodyAccountOpened
+    -- ^ A custody account is opened other than by a SEIZE.
+  | LockedHoldingMarked
+  | NothingToMark
+  | UnlikeHoldings
+    -- ^ Holdings are merged that do not carry the same marks.
+  | ForeignReport
+    -- ^ A holding change is reported by a party other than the registry.
+  | ForeignRecording
+    -- ^ A receipt is recorded by a party other than the registry, or for one.
+
+  -- Rejections by the ledger itself
+  | MissingContract
+    -- ^ A contract that the submission uses is not active: the effect of a
+    -- closed case, an effect that was recreated, or a holding that was used.
+  | UndisclosedContract
+    -- ^ The submitting parties do not see a contract that they use.
+  | NoActor
+    -- ^ A choice is exercised without any controller.
+  | AbsentController
+    -- ^ A controller of the choice is not among the submitting parties.
+  deriving (Eq, Show)

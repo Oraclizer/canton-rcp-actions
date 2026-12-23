@@ -1,0 +1,374 @@
+-- Copyright (c) 2026 Oraclizer Labs, Inc.
+-- SPDX-License-Identifier: Apache-2.0
+
+-- | Cases and the transition table (section 6).
+module RcpActions.Conformance.Transitions where
+
+import DA.Assert ((===))
+import DA.Foldable (forA_)
+import DA.List (mapWithIndex)
+import DA.Optional (fromSome)
+import DA.Time (addRelTime, hours)
+import Daml.Script
+
+import Splice.Api.Token.HoldingV2
+import Splice.Api.Token.Regulatory.V1
+
+import RcpActions.Conformance.Harness
+import RcpActions.Conformance.RegistryUnderTest
+import RcpActions.Conformance.Scenario
+import RcpActions.Conformance.Violation
+
+
+-- The table
+------------
+
+-- | The states of a case.
+data CaseState = None_ | Frozen | Restricted | Custody | Closed
+  deriving (Eq, Show)
+
+-- | The transition table of section 6, one entry for each action or reversal.
+transitionTable : [(CaseState, RegulatoryCommandKind, CaseState)]
+transitionTable =
+  [ (None_, RCK_Action RA_Freeze, Frozen)
+  , (None_, RCK_Action RA_Restrict, Restricted)
+  , (None_, RCK_Action RA_Seize, Custody)
+  , (None_, RCK_Action RA_Confiscate, Closed)
+  , (None_, RCK_Action RA_Liquidate, Closed)
+  , (None_, RCK_Action RA_Recover, Closed)
+  , (Frozen, RCK_Reversal RR_Unfreeze, Closed)
+  , (Frozen, RCK_Action RA_Seize, Custody)
+  , (Frozen, RCK_Action RA_Confiscate, Closed)
+  , (Restricted, RCK_Reversal RR_Unrestrict, Closed)
+  , (Restricted, RCK_Action RA_Freeze, Frozen)
+  , (Restricted, RCK_Action RA_Confiscate, Closed)
+  , (Custody, RCK_Reversal RR_Release, Closed)
+  , (Custody, RCK_Action RA_Confiscate, Closed)
+  , (Custody, RCK_Action RA_Liquidate, Closed)
+  , (Custody, RCK_Action RA_Recover, Closed)
+  ]
+
+allKinds : [RegulatoryCommandKind]
+allKinds = map RCK_Action allActions ++ map RCK_Reversal [RR_Unfreeze, RR_Release, RR_Unrestrict]
+
+-- | Every command is tried in every state in which it can name the case. The
+-- registry applies those that the table lists, with the state that the table
+-- gives, and rejects all others.
+test_everyCommandInEveryStateFollowsTheTable : Script ()
+test_everyCommandInEveryStateFollowsTheTable = do
+  s <- setUp allActions
+  let attempts =
+        [ (state, kind) | state <- [None_, Frozen, Restricted, Custody, Closed], kind <- allKinds
+        -- A reversal always names an effect, so it cannot start a case.
+        , state /= None_ || kind `elem` map RCK_Action allActions ]
+  length attempts === 42
+  forA_ (mapWithIndex (,) attempts) $ \(index, (state, kind)) -> do
+    let name = "t" <> show index
+        account = (accountOf s.alice) with id = name
+    openAccount s.registry s.instrumentId account
+    held <- mint s account 100.0
+    named <- caseIn s state name account held
+    let expected = [to | (from, listed, to) <- transitionTable, from == state, listed == kind]
+        step = commandOf s kind ("step-" <> name) account named
+    inputs <- inputsFor s kind account named
+    case expected of
+      [to] -> do
+        applied <- byCourt s step inputs
+        applied.receipt.parentCommandId === fmap (\(_, effect) -> effect.commandId) named
+        optional (pure ()) (\(_, effect) -> applied.receipt.caseId === effect.caseId) named
+        stateAfter s applied `yields` to
+        -- The effect that the command ended is gone.
+        remaining <- filter (\(_, effect) -> effect.caseId == applied.receipt.caseId) <$> effectsInForce s
+        length remaining === (if to == Closed then 0 else 1)
+      _ -> rejects s (if state == Closed then MissingContract else UnlistedTransition) [s.court] step inputs
+
+-- | Bring a case into a state and return the effect that a next command would
+-- name: the effect in force or, for a closed case, the one that was ended.
+caseIn : Scenario -> CaseState -> Text -> Account -> [ContractId Holding] -> Script (Optional InForce)
+caseIn s state name account held = case state of
+  None_ -> pure None
+  Frozen -> started (freezeOf s ("start-" <> name) account (Some 60.0)) held
+  Restricted -> started (restrictOf s ("start-" <> name) account barSending) []
+  Custody -> started (seizeOf s ("start-" <> name) account 60.0) held
+  Closed -> do
+    ended <- caseIn s Frozen name account held
+    marked <- holdingsMarked s account ("start-" <> name)
+    byCourt s (reversalOf s RR_Unfreeze ("end-" <> name) (fromSome ended)) marked
+    pure ended
+  where
+    started command inputs = do
+      byCourt s command inputs
+      Some <$> effectOf s command.commandId
+
+-- | A command of a kind, well formed for the state of the case that it names.
+commandOf : Scenario -> RegulatoryCommandKind -> Text -> Account -> Optional InForce -> AnyCommand
+commandOf s kind commandId account named = case kind of
+    RCK_Reversal reversal -> AnyReversal (reversalOf s reversal commandId (fromSome named))
+    RCK_Action action -> AnyAction $ optional identity continuing named $ case action of
+      RA_Freeze -> freezeOf s commandId account (Some 10.0)
+      RA_Restrict -> restrictOf s commandId account barSending
+      RA_Seize -> seizeOf s commandId account 10.0
+      _ -> disposalOf s action commandId account 10.0
+
+-- | The holdings that such a command acts on: those that the effect restrains
+-- or, if there is none that restrains any, those of the account.
+inputsFor : Scenario -> RegulatoryCommandKind -> Account -> Optional InForce -> Script [ContractId Holding]
+inputsFor s kind account named = case (named, kind) of
+  (_, RCK_Action RA_Restrict) -> pure []
+  (_, RCK_Reversal RR_Unrestrict) -> pure []
+  (Some (_, effect), _) | effect.action /= RA_Restrict ->
+    holdingsMarked s (fromSome (restrictedAccount effect)) effect.commandId
+  _ -> map fst <$> holdingsOf s account
+
+stateAfter : Scenario -> Applied -> Script CaseState
+stateAfter s applied = case applied.effectCid of
+  None -> pure Closed
+  Some cid -> do
+    Some effect <- queryInterfaceContractId s.registry.admin cid
+    pure $ case effect.action of
+      RA_Freeze -> Frozen
+      RA_Restrict -> Restricted
+      _ -> Custody
+
+-- | A command of either kind, where a test handles both.
+data AnyCommand = AnyAction ActionCommand | AnyReversal ReversalCommand
+
+instance IsCommand AnyCommand where
+  toCommand command = case command of
+    AnyAction action -> RC_Action action
+    AnyReversal reversal -> RC_Reversal reversal
+  orderedBy authority command = case command of
+    AnyAction action -> AnyAction (orderedBy authority action)
+    AnyReversal reversal -> AnyReversal (orderedBy authority reversal)
+
+
+-- Commands that continue a case
+--------------------------------
+
+-- | A continuing command carries the `caseId` and the subject of the case.
+test_continuingCommandBelongsToTheCaseOfTheEffect : Script ()
+test_continuingCommandBelongsToTheCaseOfTheEffect = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+      bob = accountOf s.bob
+  held <- mint s alice 50.0
+  byCourt s (freezeOf s "A" alice (Some 50.0)) held
+  freeze <- effectOf s "A"
+  marked <- holdingsMarked s alice "A"
+  let seize = continuing freeze (seizeOf s "B" alice 50.0)
+  rejects s ForeignCaseId [s.court] (seize with caseId = "another case") marked
+  rejects s ForeignSubject [s.court] (seize with scope = Scope_Account bob) marked
+  byCourt s seize marked
+
+  -- A command on one account cannot continue a case about the whole instrument.
+  byCourt s (instrumentWide (restrictOf s "C" alice barBoth)) []
+  bar <- effectOf s "C"
+  rejects s ForeignSubject [s.court] (continuing bar (freezeOf s "D" alice (Some 1.0))) []
+
+-- | A continuing command names the instrument of the effect as well, where a
+-- registry has one factory for several instruments.
+test_continuingCommandNamesTheInstrumentOfTheEffect : Script ()
+test_continuingCommandNamesTheInstrumentOfTheEffect = do
+  one <- setUp allActions
+  let share = InstrumentId with admin = one.registry.admin; id = "SHARE"
+      alice = accountOf one.alice
+  openInstrument one.registry share
+  openAccount one.registry share alice
+  registry <- underPolicy one.registry Policy with
+    instruments = [one.instrumentId.id, share.id]
+    supportedActions = allActions
+    accepted = [(one.court, allActions, ["court.example"])]
+    authorityParties = [("court.example", one.court)]
+    superior = []
+  let s = one with registry
+  byCourt s (restrictOf s "A" alice barSending) []
+  restriction <- effectOf s "A"
+  let freeze = continuing restriction (freezeOf s "B" alice None)
+  rejects s ForeignSubject [s.court] (freeze with instrumentId = share) []
+  byCourt s freeze []
+  -- The factory does apply commands on the other instrument.
+  byCourt (s with instrumentId = share) (freezeOf (s with instrumentId = share) "C" alice None) []
+  pure ()
+
+-- | A command that continues a FREEZE or a custody names all holdings that the
+-- effect restrains, and no others.
+test_continuingCommandTakesEverythingTheEffectRestrains : Script ()
+test_continuingCommandTakesEverythingTheEffectRestrains = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+  one <- mint s alice 20.0
+  two <- mint s alice 30.0
+  three <- mint s alice 40.0
+  byCourt s (freezeOf s "A" alice (Some 50.0)) (one ++ two)
+  freeze <- effectOf s "A"
+  marked@[larger, smaller] <- holdingsMarked s alice "A"
+  let seize = continuing freeze (seizeOf s "B" alice 50.0)
+  rejects s IncompleteInputs [s.court] seize [larger]
+  rejects s UnrelatedInput [s.court] seize (marked ++ three)
+  applied <- byCourt s seize [smaller, larger]
+  (applied.receipt.amount, applied.receipt.restrained) === (None, Some 50.0)
+  contentsOf s alice `yields` [(40.0, [])]
+
+  custody <- effectOf s "B"
+  let confiscate = continuing custody (disposalOf s RA_Confiscate "C" alice 50.0)
+  rejects s IncompleteInputs [s.court] confiscate []
+  held <- holdingsMarked s (custodyAccountOf s alice "B") "B"
+  applied <- byCourt s confiscate held
+  (applied.receipt.amount, applied.receipt.restrained) === (None, Some 50.0)
+  balanceOf s (accountOf s.treasury) `yields` 50.0
+
+-- | A SEIZE or a CONFISCATE cannot continue a FREEZE that restrains nothing.
+test_freezeWithoutHoldingsContinuesIntoNoSeizure : Script ()
+test_freezeWithoutHoldingsContinuesIntoNoSeizure = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+      registry = [s.registry.admin]
+  byRegistry s (freezeOf s "A" alice (Some 50.0)) []
+  byRegistry s (freezeOf s "B" alice None) []
+  forA_ ["A", "B"] $ \commandId -> do
+    freeze <- effectOf s commandId
+    let recorded = orderedBy (onRecord (courtOrder s))
+    rejects s NothingRestrained registry (recorded (continuing freeze (seizeOf s "C" alice 1.0))) []
+    rejects s NothingRestrained registry
+      (recorded (continuing freeze (disposalOf s RA_Confiscate "C" alice 1.0))) []
+
+-- | Whether a FREEZE that can still take hold of more restrains a holding
+-- that is not marked yet, only the registry can tell. It does not leave the
+-- answer to the actors who submit the command.
+test_onlyTheRegistryVouchesForUnmarkedHoldings : Script ()
+test_onlyTheRegistryVouchesForUnmarkedHoldings = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+  held <- mint s alice 50.0
+  forgotten <- mint s alice 7.0
+  byCourt s (freezeOf s "A" alice None) held
+  freeze <- effectOf s "A"
+  marked <- holdingsMarked s alice "A"
+  let seize = continuing freeze (seizeOf s "B" alice 50.0)
+  rejects s UnverifiableInputs [s.court] seize marked
+  -- The registry names the holding without a mark along with the others.
+  applied <- byRegistry s seize (marked ++ forgotten)
+  applied.receipt.restrained === Some 57.0
+  balanceOf s alice `yields` 0.0
+
+  -- The same goes for a FREEZE with an outstanding part.
+  more <- mint s alice 50.0
+  byCourtWithRegistry s (freezeOf s "C" alice (Some 60.0)) more
+  freeze <- effectOf s "C"
+  marked <- holdingsMarked s alice "C"
+  let confiscate = continuing freeze (disposalOf s RA_Confiscate "D" alice 1.0)
+  rejects s UnverifiableInputs [s.court] confiscate marked
+  byRegistry s confiscate marked
+  pure ()
+
+-- | A command that continues a FREEZE takes what it restrains without a mark
+-- along with the marked holdings, up to its amount.
+test_continuedFreezeTakesWhatItRestrainsWithoutAMark : Script ()
+test_continuedFreezeTakesWhatItRestrainsWithoutAMark = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+  named <- mint s alice 50.0
+  notNamed <- mint s alice 20.0
+  byCourtWithRegistry s (freezeOf s "A" alice (Some 60.0)) named
+  freeze <- effectOf s "A"
+  marked <- holdingsMarked s alice "A"
+  applied <- byRegistry s (continuing freeze (seizeOf s "B" alice 1.0)) (marked ++ notNamed)
+  applied.receipt.restrained === Some 60.0
+  contentsOf s alice `yields` [(10.0, [])]
+
+-- | A command that continues the later of two FREEZE effects moves what that
+-- one restrains and leaves to the earlier one what it is due first. What it
+-- moves is the same whether the registry has marked the holdings before,
+-- and also while they carry another lock and cannot be marked.
+test_continuingALaterFreezeLeavesTheEarlierItsPart : Script ()
+test_continuingALaterFreezeLeavesTheEarlierItsPart = do
+  forA_ [(False, True), (True, True), (False, False)] $ \(markedBefore, lockHasEnded) -> do
+    s <- setUp allActions
+    now <- getTime
+    let alice = accountOf s.alice
+    held <- mint s alice 70.0
+    locked <- mintWithLock s alice 40.0 (Some (vestingUntil s (now `addRelTime` hours 1)))
+    byCourtWithRegistry s (freezeOf s "A" alice (Some 100.0)) held
+    byRegulatorWithRegistry s (freezeOf s "B" alice (Some 50.0)) []
+    if lockHasEnded then passTime (hours 1) else pure ()
+    inputs <- if markedBefore
+      then mark s alice locked >> holdingsMarked s alice "B"
+      else pure locked
+
+    -- What counts toward A cannot be named, although a part of B is outstanding.
+    freeze <- effectOf s "B"
+    let seize = continuing freeze (seizeOf s "C" alice 1.0)
+    ofTheEarlier <- holdingsMarked s alice "A"
+    rejects s UnrelatedInput [s.regulator, s.registry.admin]
+      (orderedBy (regulatorOrder s) seize) (ofTheEarlier ++ inputs)
+
+    -- Of the 40, the first 30 are due to A and the other 10 to B.
+    applied <- byRegulatorWithRegistry s seize inputs
+    (applied.receipt.restrained, applied.receipt.overridden) === (Some 10.0, [])
+    contentsOf s (custodyAccountOf s alice "C") `yields` [(10.0, ["C"])]
+    contentsOf s alice `yields` [(70.0, ["A"]), (30.0, if lockHasEnded then ["A"] else [])]
+
+-- | A FREEZE without an amount restrains holdings that carry another lock, too,
+-- so the SEIZE that continues it takes them along. The lock outlasts the
+-- custody.
+test_continuingAFreezeWithoutAnAmountTakesLockedHoldingsToo : Script ()
+test_continuingAFreezeWithoutAnAmountTakesLockedHoldingsToo = do
+  s <- setUp allActions
+  now <- getTime
+  let alice = accountOf s.alice
+      vesting = vestingUntil s (now `addRelTime` hours 1)
+  held <- mint s alice 30.0
+  locked <- mintWithLock s alice 20.0 (Some vesting)
+  byCourt s (freezeOf s "A" alice None) held
+  freeze <- effectOf s "A"
+  marked <- holdingsMarked s alice "A"
+  applied <- byCourtWithRegistry s (continuing freeze (seizeOf s "B" alice 1.0)) (marked ++ locked)
+  applied.receipt.restrained === Some 50.0
+  contentsOf s (custodyAccountOf s alice "B") `yields` [(30.0, ["B"]), (20.0, ["B"])]
+  contentsOf s alice `yields` []
+
+  custody <- effectOf s "B"
+  byCourt s (reversalOf s RR_Release "undo-B" custody)
+    =<< holdingsMarked s (custodyAccountOf s alice "B") "B"
+  returned <- map snd <$> holdingsOf s alice
+  [(holding.amount, holding.lock) | holding <- returned] === [(30.0, None), (20.0, Some vesting)]
+
+-- | When a SEIZE ends a FREEZE with an outstanding part, that part is no longer
+-- restrained. A new FREEZE that is applied beforehand keeps it frozen.
+test_seizureEndsTheOutstandingPartOfItsFreeze : Script ()
+test_seizureEndsTheOutstandingPartOfItsFreeze = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+      seizeUnder commandId = do
+        freeze <- effectOf s commandId
+        marked <- holdingsMarked s alice commandId
+        byRegistry s (continuing freeze (seizeOf s ("seize-" <> commandId) alice 1.0)) marked
+  held <- mint s alice 70.0
+  byRegistry s (freezeOf s "A" alice (Some 100.0)) held
+  seizeUnder "A"
+  received <- mint s alice 40.0
+  contentsOf s alice `yields` [(40.0, [])]
+
+  byRegistry s (freezeOf s "B" alice (Some 100.0)) received
+  byRegistry s (freezeOf s "C" alice (Some 60.0)) []
+  seizeUnder "B"
+  mint s alice 80.0
+  contentsOf s alice `yields` [(60.0, ["C"]), (20.0, [])]
+
+-- | Several cases can be executed under one order, and a later order opens
+-- a case of its own (section 6).
+test_oneOrderRunsThroughSeveralCases : Script ()
+test_oneOrderRunsThroughSeveralCases = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+      bob = accountOf s.bob
+  one <- mint s alice 50.0
+  two <- mint s bob 50.0
+  byCourt s (freezeOf s "A" alice (Some 20.0)) one
+  byCourt s (freezeOf s "B" bob (Some 20.0)) two
+  -- The order is raised by 15.
+  byCourt s (freezeOf s "C" alice (Some 15.0)) =<< holdingsUnmarked s alice
+  effects <- map snd <$> effectsInForce s
+  forA_ effects $ \effect -> effect.authority.reference === (courtOrder s).reference
+  length effects === 3
+  contentsOf s alice `yields` [(20.0, ["A"]), (15.0, []), (15.0, ["C"])]

@@ -1,0 +1,584 @@
+-- Copyright (c) 2026 Oraclizer Labs, Inc.
+-- SPDX-License-Identifier: Apache-2.0
+
+-- | FREEZE and UNFREEZE of an account (section 7).
+module RcpActions.Conformance.Freezes where
+
+import DA.Action (foldlA, unless, void)
+import DA.Assert ((===))
+import DA.Foldable (forA_)
+import DA.List (head)
+import DA.Optional (isSome)
+import DA.Random (Minstd, minstd_init, minstd_rand)
+import DA.Text qualified as T
+import DA.TextMap qualified as TextMap
+import DA.Time (addRelTime, hours)
+import Daml.Script
+
+import Splice.Api.Token.HoldingV2
+import Splice.Api.Token.MetadataV1
+import Splice.Api.Token.Regulatory.V1
+import Splice.Api.Token.TransferInstructionV2
+
+import RcpActions.Conformance.Harness
+import RcpActions.Conformance.RegistryUnderTest
+import RcpActions.Conformance.Scenario
+import RcpActions.Conformance.Violation
+
+
+-- What a FREEZE restrains
+--------------------------
+
+-- | A FREEZE with an amount splits a larger holding, so that the owner keeps
+-- the use of the rest. UNFREEZE takes the mark and the lock off.
+test_freezeWithAnAmountRestrainsThatAmountAndNoMore : Script ()
+test_freezeWithAnAmountRestrainsThatAmountAndNoMore = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+      bob = accountOf s.bob
+  held <- mint s alice 100.0
+  byCourt s (freezeOf s "A" alice (Some 60.0)) held
+  contentsOf s alice `yields` [(60.0, ["A"]), (40.0, [])]
+  statementOf s "A" `yields` (Some 60.0, Some 60.0)
+
+  restrained <- holdingsMarked s alice "A"
+  free <- holdingsUnmarked s alice
+  rejectsTransfer s RestrainedHolding alice bob 10.0 restrained
+  rejectsTransfer s RestrainedHolding alice bob 90.0 (restrained ++ free)
+  transferFrom s alice bob 40.0 free
+
+  freeze <- effectOf s "A"
+  byCourt s (reversalOf s RR_Unfreeze "undo-A" freeze) restrained
+  commandsInForce s `yields` []
+  [(released, holding)] <- holdingsOf s alice
+  (holding.amount, marksOf holding, holding.lock) === (60.0, [], None)
+  transferFrom s alice bob 60.0 [released]
+  balanceOf s bob `yields` 100.0
+
+-- | A FREEZE without an amount restrains every holding from the moment at which
+-- it is applied, named or not, and everything that the account receives later.
+test_freezeWithoutAnAmountRestrainsEveryHolding : Script ()
+test_freezeWithoutAnAmountRestrainsEveryHolding = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+      bob = accountOf s.bob
+  held <- mint s alice 100.0
+  byCourt s (freezeOf s "A" alice None) []
+  contentsOf s alice `yields` [(100.0, [])]
+  rejectsTransfer s RestrainedHolding alice bob 1.0 held
+
+  -- The registry marks the holdings afterwards.
+  mark s alice held
+  contentsOf s alice `yields` [(100.0, ["A"])]
+  statementOf s "A" `yields` (None, None)
+
+  issued <- mint s bob 30.0
+  transferFrom s bob alice 25.0 issued
+  contentsOf s alice `yields` [(100.0, ["A"]), (25.0, ["A"])]
+  marked <- holdingsMarked s alice "A"
+  rejectsTransfer s RestrainedHolding alice bob 1.0 marked
+
+  freeze <- effectOf s "A"
+  byCourtWithRegistry s (reversalOf s RR_Unfreeze "undo-A" freeze) marked
+  contentsOf s alice `yields` [(100.0, []), (25.0, [])]
+
+-- | Nothing on the ledger states how much a FREEZE without an amount has
+-- marked. A command that ends it is therefore applied only with the registry
+-- among its actors, which can tell whether the input holdings are complete.
+test_onlyTheRegistryVouchesForTheEndOfAFreezeWithoutAnAmount : Script ()
+test_onlyTheRegistryVouchesForTheEndOfAFreezeWithoutAnAmount = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+  held <- mint s alice 30.0
+  byCourt s (freezeOf s "A" alice None) held
+  freeze <- effectOf s "A"
+  marked <- holdingsMarked s alice "A"
+  let undo = reversalOf s RR_Unfreeze "undo-A" freeze
+  forA_ [marked, []] $ rejects s UnverifiableInputs [s.court] undo
+  rejects s UnverifiableInputs [s.court] (continuing freeze (seizeOf s "B" alice 1.0)) marked
+  rejects s UnverifiableInputs [s.court]
+    (continuing freeze (disposalOf s RA_Confiscate "B" alice 1.0)) marked
+  byCourtWithRegistry s undo marked
+  contentsOf s alice `yields` [(30.0, [])]
+
+-- | A FREEZE of more than the account holds restrains all of it and, up to
+-- its outstanding part, what the account receives later.
+test_freezeLargerThanTheBalanceRestrainsLaterReceipts : Script ()
+test_freezeLargerThanTheBalanceRestrainsLaterReceipts = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+      bob = accountOf s.bob
+  held <- mint s alice 70.0
+  applied <- byCourtWithRegistry s (freezeOf s "A" alice (Some 100.0)) held
+  (applied.receipt.amount, applied.receipt.restrained) === (Some 100.0, Some 70.0)
+  statementOf s "A" `yields` (Some 100.0, Some 70.0)
+
+  -- A receipt smaller than the outstanding part is restrained as a whole.
+  issued <- mint s bob 100.0
+  received <- transferFrom s bob alice 10.0 issued
+  contentsOf s alice `yields` [(70.0, ["A"]), (10.0, ["A"])]
+
+  -- A larger one is split, and only the part that is due is restrained.
+  completed <- transferFrom s bob alice 50.0 received.senderChangeCids
+  contentsOf s alice `yields` [(70.0, ["A"]), (30.0, []), (20.0, ["A"]), (10.0, ["A"])]
+  case completed.output of
+    TransferInstructionResult_Completed cids -> length cids === 2
+    _ -> fail "the transfer is not completed"
+
+  -- Nothing is outstanding any more.
+  transferFrom s bob alice 40.0 completed.senderChangeCids
+  contentsOf s alice `yields`
+    [(70.0, ["A"]), (40.0, []), (30.0, []), (20.0, ["A"]), (10.0, ["A"])]
+  free <- holdingsUnmarked s alice
+  transferFrom s alice bob 70.0 free
+  balanceOf s alice `yields` 100.0
+
+-- | A FREEZE that its input holdings do not cover restrains whatever else the
+-- account holds, and only the registry can tell what that is. An actor alone
+-- cannot tie up a whole account by naming too little of it.
+test_onlyTheRegistryLeavesAPartOutstanding : Script ()
+test_onlyTheRegistryLeavesAPartOutstanding = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+      bob = accountOf s.bob
+  one <- mint s alice 100.0
+  two <- mint s alice 100.0
+  rejects s UnverifiableOutstandingPart [s.court] (freezeOf s "A" alice (Some 100.0)) []
+  rejects s UnverifiableOutstandingPart [s.court] (freezeOf s "A" alice (Some 250.0)) (one ++ two)
+  applied <- byCourt s (freezeOf s "A" alice (Some 100.0)) one
+  applied.receipt.restrained === Some 100.0
+  transferFrom s alice bob 100.0 two
+
+  -- The registry answers for it that the account holds nothing else.
+  applied <- byCourtWithRegistry s (freezeOf s "B" alice (Some 20.0)) []
+  applied.receipt.restrained === Some 0.0
+  mint s alice 30.0
+  contentsOf s alice `yields` [(100.0, ["A"]), (20.0, ["B"]), (10.0, [])]
+
+-- | While a FREEZE has an outstanding part, it restrains whatever the account
+-- holds, so nothing leaves the account, even if the FREEZE did not name it.
+test_nothingLeavesAnAccountWhileAPartIsOutstanding : Script ()
+test_nothingLeavesAnAccountWhileAPartIsOutstanding = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+      bob = accountOf s.bob
+  named <- mint s alice 70.0
+  notNamed <- mint s alice 50.0
+  byCourtWithRegistry s (freezeOf s "A" alice (Some 100.0)) named
+  rejectsTransfer s RestrainedHolding alice bob 1.0 notNamed
+
+  -- The registry marks what is due, and the rest is free.
+  mark s alice notNamed
+  contentsOf s alice `yields` [(70.0, ["A"]), (30.0, ["A"]), (20.0, [])]
+  free <- holdingsUnmarked s alice
+  transferFrom s alice bob 20.0 free
+  pure ()
+
+-- | A FREEZE prefers holdings without another lock, and only what they do not
+-- cover falls to the locked ones. What it does not need of those is free when
+-- their lock ends.
+test_freezePrefersHoldingsWithoutAnotherLock : Script ()
+test_freezePrefersHoldingsWithoutAnotherLock = do
+  s <- setUp allActions
+  now <- getTime
+  let alice = accountOf s.alice
+      bob = accountOf s.bob
+      longer = vestingUntil s (now `addRelTime` hours 2)
+  lockedLonger <- mintWithLock s alice 50.0 (Some longer)
+  locked <- mintWithLock s alice 25.0 (Some (vestingUntil s (now `addRelTime` hours 1)))
+  free <- mint s alice 40.0
+  byCourt s (freezeOf s "A" alice (Some 40.0)) free
+  statementOf s "A" `yields` (Some 40.0, Some 40.0)
+
+  -- A second FREEZE has the two locked holdings. After the first of the locks
+  -- has ended, it takes that holding as a whole and the rest from the other.
+  byRegulatorWithRegistry s (freezeOf s "B" alice (Some 60.0)) []
+  passTime (hours 1)
+  freeze <- effectOf s "B"
+  applied <- byRegulatorWithRegistry s (continuing freeze (seizeOf s "C" alice 1.0)) (lockedLonger ++ locked)
+  applied.receipt.restrained === Some 60.0
+  [_, (_, rest)] <- holdingsOf s alice
+  (rest.amount, rest.lock) === (15.0, Some longer)
+  passTime (hours 1)
+  transferFrom s alice bob 15.0 =<< holdingsUnmarked s alice
+  pure ()
+
+-- | What a transfer returns to a frozen account as change is no receipt, so the
+-- FREEZE takes nothing of it.
+test_changeOfATransferIsNoReceipt : Script ()
+test_changeOfATransferIsNoReceipt = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+  held <- mint s alice 100.0
+  byCourt s (freezeOf s "A" alice (Some 30.0)) held
+  transferFrom s alice (accountOf s.bob) 50.0 =<< holdingsUnmarked s alice
+  contentsOf s alice `yields` [(30.0, ["A"]), (20.0, [])]
+  transferFrom s alice alice 15.0 =<< holdingsUnmarked s alice
+  contentsOf s alice `yields` [(30.0, ["A"]), (15.0, []), (5.0, [])]
+
+-- | Issuing holdings to a frozen account is a receipt like any other.
+test_mintUnderAFreezeArrivesMarked : Script ()
+test_mintUnderAFreezeArrivesMarked = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+  byCourtWithRegistry s (freezeOf s "A" alice (Some 40.0)) []
+  mint s alice 100.0
+  contentsOf s alice `yields` [(60.0, []), (40.0, ["A"])]
+
+
+-- Several FREEZE effects on one account
+----------------------------------------
+
+-- | The example of section 7: FREEZE A of 100 before FREEZE B of 50.
+test_exampleOfSection7 : Script ()
+test_exampleOfSection7 = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+      bob = accountOf s.bob
+      restrainedBy = quantityMarked s alice
+      unrestrained = quantityUnmarked s alice
+
+  -- A is applied to an account that holds 70.
+  held <- mint s alice 70.0
+  byCourtWithRegistry s (freezeOf s "A" alice (Some 100.0)) held
+  balanceOf s alice `yields` 70.0
+  statementOf s "A" `yields` (Some 100.0, Some 70.0)
+  unrestrained `yields` 0.0
+
+  -- B is applied.
+  byRegulatorWithRegistry s (freezeOf s "B" alice (Some 50.0)) []
+  statementOf s "A" `yields` (Some 100.0, Some 70.0)
+  statementOf s "B" `yields` (Some 50.0, Some 0.0)
+  unrestrained `yields` 0.0
+
+  -- The account receives 60. The views trail until the registry recreates the
+  -- effects.
+  issued <- mint s bob 60.0
+  transferFrom s bob alice 60.0 issued
+  balanceOf s alice `yields` 130.0
+  restrainedBy "A" `yields` 100.0
+  restrainedBy "B" `yields` 30.0
+  unrestrained `yields` 0.0
+  statementOf s "A" `yields` (Some 100.0, Some 70.0)
+  refresh s "A"
+  refresh s "B"
+  statementOf s "A" `yields` (Some 100.0, Some 100.0)
+  statementOf s "B" `yields` (Some 50.0, Some 30.0)
+
+  -- A is ended by UNFREEZE. What it releases goes to B first.
+  freezeA <- effectOf s "A"
+  markedA <- holdingsMarked s alice "A"
+  byCourt s (reversalOf s RR_Unfreeze "undo-A" freezeA) markedA
+  balanceOf s alice `yields` 130.0
+  restrainedBy "B" `yields` 50.0
+  unrestrained `yields` 80.0
+  refresh s "B"
+  statementOf s "B" `yields` (Some 50.0, Some 50.0)
+  free <- holdingsUnmarked s alice
+  transferFrom s alice bob 80.0 free
+  pure ()
+
+-- | What the account receives goes to the FREEZE effects in the order in which
+-- their commands were applied, whatever the size of their outstanding parts.
+test_outstandingPartsAreServedInTheOrderOfTheCommands : Script ()
+test_outstandingPartsAreServedInTheOrderOfTheCommands = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+  byRegulatorWithRegistry s (freezeOf s "first" alice (Some 30.0)) []
+  byCourtWithRegistry s (freezeOf s "second" alice (Some 10.0)) []
+  mint s alice 20.0
+  contentsOf s alice `yields` [(20.0, ["first"])]
+  mint s alice 15.0
+  contentsOf s alice `yields` [(20.0, ["first"]), (10.0, ["first"]), (5.0, ["second"])]
+  mint s alice 15.0
+  contentsOf s alice `yields`
+    [(20.0, ["first"]), (10.0, []), (10.0, ["first"]), (5.0, ["second"]), (5.0, ["second"])]
+
+-- | The amounts of two FREEZE effects add up: a holding counts toward one of
+-- them only.
+test_amountsOfFreezesAddUp : Script ()
+test_amountsOfFreezesAddUp = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+  held <- mint s alice 100.0
+  byCourt s (freezeOf s "A" alice (Some 30.0)) held
+  -- The second FREEZE names a holding that counts toward the first one, too.
+  everything <- map fst <$> holdingsOf s alice
+  byRegulator s (freezeOf s "B" alice (Some 30.0)) everything
+  contentsOf s alice `yields` [(40.0, []), (30.0, ["A"]), (30.0, ["B"])]
+  statementOf s "B" `yields` (Some 30.0, Some 30.0)
+
+-- | A FREEZE without an amount restrains holdings that count toward another
+-- FREEZE as well. Ending one of the two leaves the other in force.
+test_freezeWithoutAnAmountOverlapsAnyOther : Script ()
+test_freezeWithoutAnAmountOverlapsAnyOther = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+      bob = accountOf s.bob
+  held <- mint s alice 100.0
+  byCourt s (freezeOf s "A" alice (Some 30.0)) held
+  everything <- map fst <$> holdingsOf s alice
+  byRegulator s (freezeOf s "B" alice None) everything
+  contentsOf s alice `yields` [(70.0, ["B"]), (30.0, ["A", "B"])]
+
+  freezeA <- effectOf s "A"
+  markedA <- holdingsMarked s alice "A"
+  byCourt s (reversalOf s RR_Unfreeze "undo-A" freezeA) markedA
+  contentsOf s alice `yields` [(70.0, ["B"]), (30.0, ["B"])]
+  marked <- holdingsMarked s alice "B"
+  rejectsTransfer s RestrainedHolding alice bob 1.0 marked
+
+  -- A receipt goes to both as well, as far as C has a part outstanding.
+  byCourtWithRegistry s (freezeOf s "C" alice (Some 110.0)) marked
+  mint s alice 25.0
+  contentsOf s alice `yields` [(70.0, ["B", "C"]), (30.0, ["B", "C"]), (15.0, ["B"]), (10.0, ["B", "C"])]
+
+
+-- | The rules for several FREEZE effects hold at every step of a long history
+-- of receipts, transfers, FREEZE and UNFREEZE commands: together, the effects
+-- with an amount restrain the sum of their amounts, or all that the account
+-- holds while it holds less, and the earlier ones are served first.
+test_amountsAddUpThroughoutALongHistory : Script ()
+test_amountsAddUpThroughoutALongHistory = do
+  s <- setUp allActions
+  foldlA (nextStep s) History with random = minstd_init 7; freezes = []; steps = 0
+    (replicate 80 ())
+  pure ()
+
+-- | Where a history stands: the FREEZE effects in force on Alice's account, in
+-- the order of their commands, each with its amount.
+data History = History with
+    random : Minstd
+    freezes : [(Text, Optional Decimal)]
+    steps : Int
+
+-- | Do something at random, and check the rules afterwards.
+nextStep : Scenario -> History -> () -> Script History
+nextStep s history () = do
+  let alice = accountOf s.alice
+      bob = accountOf s.bob
+      (random1, choice) = minstd_rand 10 history.random
+      (random2, number) = minstd_rand 50 random1
+      quantity = intToDecimal (number + 1)
+      commandId = "step-" <> show history.steps
+      later = history with random = random2; steps = history.steps + 1
+      freezeWith amount = do
+        byCourtWithRegistry s (freezeOf s commandId alice amount) . map fst =<< holdingsOf s alice
+        pure later with freezes = history.freezes ++ [(commandId, amount)]
+  next <- case choice of
+    _ | choice < 4 -> do
+      mint s alice quantity
+      pure later
+    _ | choice < 6 -> freezeWith (Some quantity)
+    6 | all (isSome . snd) history.freezes -> freezeWith None
+    _ | choice < 9, not (null history.freezes) -> do
+      let (ended, _) = head (drop (number % length history.freezes) history.freezes)
+      freeze <- effectOf s ended
+      byCourtWithRegistry s (reversalOf s RR_Unfreeze commandId freeze) =<< holdingsMarked s alice ended
+      pure later with freezes = filter (\(id, _) -> id /= ended) history.freezes
+    _ -> do
+      free <- holdingsUnmarked s alice
+      amount <- quantityUnmarked s alice
+      unless (null free) $ void $ transferFrom s alice bob amount free
+      pure later
+
+  balance <- balanceOf s alice
+  let serve (left, due) (_, amount) = case amount of
+        Some wanted -> let part = min wanted left in (left - part, due ++ [part])
+        None -> (left, due ++ [balance])
+      (_, expected) = foldl serve (balance, []) next.freezes
+  mapA (quantityMarked s alice . fst) next.freezes `yields` expected
+  pure next
+
+
+-- Input holdings and other locks
+---------------------------------
+
+-- | UNFREEZE takes the effect off every holding that it restrains, so it has to
+-- name all that carry its mark, and no others.
+test_unfreezeNamesExactlyTheMarkedHoldings : Script ()
+test_unfreezeNamesExactlyTheMarkedHoldings = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+  one <- mint s alice 20.0
+  two <- mint s alice 30.0
+  byCourt s (freezeOf s "A" alice (Some 50.0)) (one ++ two)
+  freeze <- effectOf s "A"
+  [larger, smaller] <- holdingsMarked s alice "A"
+  let undo = reversalOf s RR_Unfreeze "undo-A" freeze
+  rejects s IncompleteMarkedInputs [s.court] undo [larger]
+  rejects s IncompleteMarkedInputs [s.court] undo []
+  byCourt s undo [larger, smaller]
+
+  byCourt s (freezeOf s "B" alice (Some 20.0)) =<< holdingsUnmarked s alice
+  other <- effectOf s "B"
+  everything <- map fst <$> holdingsOf s alice
+  rejects s UnmarkedInput [s.court] (reversalOf s RR_Unfreeze "undo-B" other) everything
+
+-- | A holding that carries another lock is not recreated in order to mark it.
+-- The FREEZE restrains it all the same, and the registry marks it once that
+-- lock ends.
+test_holdingWithAnotherLockIsRestrainedWithoutAMark : Script ()
+test_holdingWithAnotherLockIsRestrainedWithoutAMark = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+      bob = accountOf s.bob
+  now <- getTime
+  let vesting = vestingUntil s (now `addRelTime` hours 2)
+  locked <- mintWithLock s alice 50.0 (Some vesting)
+  free <- mint s alice 40.0
+
+  -- Neither FREEZE nor UNFREEZE may name the locked holding.
+  rejects s OtherLockNamed [s.court] (freezeOf s "A" alice (Some 60.0)) (free ++ locked)
+  byCourtWithRegistry s (freezeOf s "A" alice (Some 60.0)) free
+  freeze <- effectOf s "A"
+  marked <- holdingsMarked s alice "A"
+  rejects s UnmarkedInput [s.court] (reversalOf s RR_Unfreeze "undo-A" freeze) (marked ++ locked)
+  holdings <- holdingsOf s alice
+  [lock | (cid, holding) <- holdings, cid `elem` locked, let lock = holding.lock] === [Some vesting]
+
+  -- After the lock has ended, the owner still cannot use the holding.
+  rejectsTransfer s RestrainedHolding alice bob 1.0 locked
+  passTime (hours 2)
+  rejectsTransfer s RestrainedHolding alice bob 1.0 locked
+  mark s alice locked
+  contentsOf s alice `yields` [(40.0, ["A"]), (30.0, []), (20.0, ["A"])]
+  transferFrom s alice bob 30.0 =<< holdingsUnmarked s alice
+  pure ()
+
+-- | The holdings that a FREEZE names have to be of its account and instrument.
+test_freezeNamesHoldingsOfItsSubjectOnly : Script ()
+test_freezeNamesHoldingsOfItsSubjectOnly = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+      share = InstrumentId with admin = s.registry.admin; id = "SHARE"
+  others <- mint s (accountOf s.bob) 10.0
+  rejects s ForeignHolding [s.court] (freezeOf s "A" alice (Some 10.0)) others
+  openInstrument s.registry share
+  openAccount s.registry share alice
+  shares <- mint (s with instrumentId = share) alice 10.0
+  rejects s HoldingOfAnotherInstrument [s.court] (freezeOf s "A" alice (Some 10.0)) shares
+
+
+-- Credits to a frozen account
+------------------------------
+
+-- | Credits under a FREEZE without an amount do not get in each other's way:
+-- two transfers that were prepared against the same state of the account are
+-- both carried out.
+test_creditsUnderAFreezeWithoutAnAmountDoNotConflict : Script ()
+test_creditsUnderAFreezeWithoutAnAmountDoNotConflict = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+      bob = accountOf s.bob
+      treasury = accountOf s.treasury
+  byCourt s (freezeOf s "A" alice None) =<< mint s alice 50.0
+  ofBob <- mint s bob 10.0
+  ofTreasury <- mint s treasury 20.0
+  (optionsOfBob, first) <- transferBy s [s.bob] =<< transferOf s bob alice 10.0 ofBob
+  (optionsOfTreasury, second) <- transferBy s [s.treasury] =<< transferOf s treasury alice 20.0 ofTreasury
+  submit optionsOfBob first
+  submit optionsOfTreasury second
+  contentsOf s alice `yields` [(50.0, ["A"]), (20.0, ["A"]), (10.0, ["A"])]
+
+-- | A credit can reach the account after the command that ends a FREEZE without
+-- an amount was prepared, so that the command does not name it. The effect
+-- decides and not the mark: what has arrived is free once the FREEZE has
+-- ended, and the registry can take the mark off.
+test_markOfAnEndedFreezeRestrainsNothing : Script ()
+test_markOfAnEndedFreezeRestrainsNothing = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+      bob = accountOf s.bob
+  held <- mint s alice 30.0
+  byCourt s (freezeOf s "A" alice None) held
+  freeze <- effectOf s "A"
+  marked <- holdingsMarked s alice "A"
+  let undo = RC_Reversal (orderedBy (onRecord (courtOrder s)) (reversalOf s RR_Unfreeze "undo-A" freeze))
+  access <- commandAccess s.registry undo marked
+  one <- mint s alice 10.0
+  two <- mint s alice 20.0
+  submit (actAs s.registry.admin <> discloseMany access.disclosures)
+    (exerciseFactory access [s.registry.admin] undo marked)
+  contentsOf s alice `yields` [(30.0, []), (20.0, ["A"]), (10.0, ["A"])]
+
+  (options, commands) <- transferBy s [s.alice] =<< transferOf s alice bob 10.0 one
+  submit options commands
+  mark s alice two
+  contentsOf s alice `yields` [(30.0, []), (20.0, [])]
+
+
+-- Privacy
+----------
+
+-- | A party that credits a frozen account sees that what it sends arrives
+-- locked, and no effect.
+test_senderToAFrozenAccountSeesNoEffect : Script ()
+test_senderToAFrozenAccountSeesNoEffect = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+      bob = accountOf s.bob
+  byCourtWithRegistry s (freezeOf s "A" alice (Some 100.0)) []
+  issued <- mint s bob 10.0
+  transferFrom s bob alice 10.0 issued
+  contentsOf s alice `yields` [(10.0, ["A"])]
+  seen <- queryInterface @RegulatoryEffect s.bob
+  length seen === 0
+
+-- | A party that transfers to a frozen account is given no effect to read
+-- along with the contracts that the transfer needs.
+test_senderIsGivenNoEffectToRead : Script ()
+test_senderIsGivenNoEffectToRead = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+      bob = accountOf s.bob
+  byCourt s (freezeOf s "A" alice None) []
+  byCourtWithRegistry s (freezeOf s "B" alice (Some 100.0)) []
+  byCourt s (instrumentWide (restrictOf s "C" alice barSending)) []
+  issued <- mint s bob 10.0
+  (options, _) <- transferBy s [s.bob] =<< transferOf s bob alice 10.0 issued
+  effects <- effectsInForce s
+  length effects === 3
+  forA_ effects $ \(effectCid, _) -> mustFail UndisclosedContract options $
+    exerciseCmd effectCid RegulatoryEffect_PublicFetch with actors = [s.bob]
+
+-- | What such a party is given names each effect and what is outstanding, and
+-- nothing of the order behind it: not the authority, the reference, the case,
+-- the supporting records, or what the command said besides.
+test_senderIsShownNothingOfTheOrder : Script ()
+test_senderIsShownNothingOfTheOrder = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+      bob = accountOf s.bob
+      revealing command = command with
+        caseId = "the matter of Alice " <> command.commandId
+        provenance = Some "sha256:0123456789abcdef"
+        observers = [s.auditor]
+        meta = Metadata with values = TextMap.fromList [("cip-tbd/xd-origin", "elsewhere")]
+      order = courtOrder s
+      secrets =
+        [ order.id, order.reference, "the matter of Alice", "0123456789abcdef", "elsewhere"
+        , partyToText s.court, partyToText s.auditor, "70.0" ]
+  byCourtWithRegistry s (revealing (freezeOf s "shown-A" alice (Some 100.0))) =<< mint s alice 70.0
+  byCourt s (revealing (freezeOf s "shown-B" alice None)) []
+  byCourt s (revealing (restrictOf s "shown-C" alice barSending)) []
+  issued <- mint s bob 10.0
+  shown <- T.intercalate " " <$> (shownWithTransfer s.registry =<< transferOf s bob alice 10.0 issued)
+  forA_ ["shown-A", "shown-B", "shown-C", "30.0"] $ \stated ->
+    expect ("the sender is not told of " <> stated) (stated `T.isInfixOf` shown)
+  forA_ secrets $ \secret ->
+    expect ("the sender is shown " <> secret) (not (secret `T.isInfixOf` shown))
+
+-- | Under a FREEZE without an amount, what a party is given for a transfer to
+-- the account states nothing that depends on how much the account holds.
+test_senderIsNotShownWhatAFrozenAccountHolds : Script ()
+test_senderIsNotShownWhatAFrozenAccountHolds = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+  issued <- mint s (accountOf s.bob) 10.0
+  instructed <- transferOf s (accountOf s.bob) alice 10.0 issued
+  byCourt s (freezeOf s "A" alice None) =<< mint s alice 1000.0
+  byRegulator s (freezeOf s "B" alice (Some 300.0)) =<< holdingsMarked s alice "A"
+  shown <- shownWithTransfer s.registry instructed
+  mint s alice 500.0
+  shownWithTransfer s.registry instructed `yields` shown

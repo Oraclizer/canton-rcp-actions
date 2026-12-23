@@ -1,0 +1,111 @@
+name: Release
+
+# A version tag runs the checks again and opens a draft release that holds the
+# packages. The maintainer reads the draft and publishes it. A version tag cannot
+# be moved or deleted, so a run by hand rehearses a tag that does not exist yet.
+# It makes no release.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Version tag to rehearse, for example v0.2.0-draft.1
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out the source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check that the tag, the changelog, the citation and the packages agree
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: node .github/scripts/verify-conformance.mjs --tag "$TAG"
+
+      - name: Install a JDK
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install the Daml SDK
+        run: ./scripts/install-daml-sdk.sh
+
+      - name: Build the packages and run the conformance suite
+        run: ./scripts/build-and-test.sh dist
+
+      - name: Check that every test passed and what the tests use
+        run: node .github/scripts/verify-conformance.mjs dist
+
+      - name: Run a selection of the tests on a Canton sandbox
+        timeout-minutes: 10
+        run: ./scripts/test-on-canton.sh dist
+
+      - name: Collect the files of the release
+        run: |
+          mkdir release
+          cp dist/*.dar release/
+          cp dist/package-ids.txt release/PACKAGE_IDS
+          (cd release && sha256sum -- *.dar > SHA256SUMS)
+          cat release/PACKAGE_IDS release/SHA256SUMS
+
+      - name: Hand the files to the next job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: release
+          if-no-files-found: error
+
+  # The only job that can write. It runs nothing of the repository or the SDK.
+  draft:
+    name: draft release
+    needs: build
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Fetch the files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: release
+
+      - name: Open the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          (cd release && sha256sum --check SHA256SUMS)
+          {
+            echo "These packages implement a draft proposal, which can still change. Do not upload them to a participant node that you keep: a participant accepts one content for a package name and version."
+            echo
+            echo "The packages and their ids:"
+            echo
+            echo '```text'
+            cat release/PACKAGE_IDS
+            echo '```'
+            echo
+            echo "\`SHA256SUMS\` has the digests of the files. [CHANGELOG.md](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/blob/${TAG}/CHANGELOG.md) lists the changes."
+          } > notes.md
+          prerelease=false
+          case "$TAG" in *-*) prerelease=true ;; esac
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --draft --prerelease="$prerelease" --title "Canton RCP Actions ${TAG}" \
+            --notes-file notes.md release/*

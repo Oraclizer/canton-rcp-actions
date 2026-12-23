@@ -1,0 +1,303 @@
+-- Copyright (c) 2026 Oraclizer Labs, Inc.
+-- SPDX-License-Identifier: Apache-2.0
+
+-- | Actors, authorities, and ids (sections 5 and 11).
+module RcpActions.Conformance.Authorization where
+
+import DA.Action (when)
+import DA.Assert ((===))
+import DA.Foldable (forA_)
+import DA.List (sort)
+import Daml.Script
+
+import Splice.Api.Token.Regulatory.V1
+
+import RcpActions.Conformance.Harness
+import RcpActions.Conformance.RegistryUnderTest
+import RcpActions.Conformance.Scenario
+import RcpActions.Conformance.Violation
+
+
+-- Actors
+---------
+
+-- | The registry applies a command only if it accepts every actor, and the
+-- holder is asked for nothing.
+test_registryDecidesWhichActorsItAccepts : Script ()
+test_registryDecidesWhichActorsItAccepts = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+      command = seizeOf s "A" alice 10.0
+      recorded = orderedBy (onRecord (courtOrder s)) command
+  held <- mint s alice 10.0
+  forA_ [[s.stranger], [s.alice], [s.registry.admin, s.stranger]] $ \actors ->
+    rejects s UnacceptedActor actors recorded held
+  rejects s UnacceptedActor [s.court, s.stranger] command held
+  applied <- apply s [s.court, s.registry.admin] command held
+  sort applied.receipt.actors === sort [s.court, s.registry.admin]
+
+-- | A command without an actor cannot be submitted, whatever the parties that
+-- submit it. The ledger sees to that, because the actors control the choice.
+test_commandNeedsAnActor : Script ()
+test_commandNeedsAnActor = do
+  s <- setUp allActions
+  let command = orderedBy (onRecord (courtOrder s)) (freezeOf s "A" (accountOf s.alice) None)
+  access <- commandAccess s.registry (RC_Action command) []
+  mustFail NoActor (actAs s.registry.admin <> discloseMany access.disclosures) $
+    exerciseFactory access [] (RC_Action command) []
+
+-- | Acceptance is per action, and it covers the reversal of the action.
+test_acceptanceIsPerAction : Script ()
+test_acceptanceIsPerAction = do
+  s <- setUp allActions
+  registry <- underPolicy s.registry Policy with
+    instruments = [s.instrumentId.id]
+    supportedActions = allActions
+    accepted =
+      [ (s.court, [RA_Freeze], ["court.example"])
+      , (s.regulator, [RA_Seize], ["court.example"]) ]
+    authorityParties = [("court.example", s.court)]
+    superior = []
+  let limited = s with registry
+      alice = accountOf s.alice
+  held <- mint s alice 10.0
+  rejects limited UnacceptedActor [s.court] (seizeOf s "A" alice 10.0) held
+  byCourt limited (freezeOf s "B" alice (Some 10.0)) held
+  freeze <- effectOf s "B"
+  marked <- holdingsMarked s alice "B"
+  let undo = reversalOf s RR_Unfreeze "undo-B" freeze
+  rejects limited UnacceptedActor [s.court, s.regulator] undo marked
+  byCourt limited undo marked
+  pure ()
+
+-- | A command that continues a case ends the effect in force, so its actors
+-- have to be accepted for the action of that effect as well. A SEIZE and its
+-- RELEASE would otherwise lift a FREEZE for those who may not lift it.
+test_endingAnEffectNeedsAcceptanceForItsAction : Script ()
+test_endingAnEffectNeedsAcceptanceForItsAction = do
+  s <- setUp allActions
+  agent <- allocateParty "agent"
+  let alice = accountOf s.alice
+  limited <- withAgents s [(agent, [RA_Seize])]
+  held <- mint s alice 10.0
+  byCourt limited (freezeOf s "A" alice (Some 10.0)) held
+  freeze <- effectOf s "A"
+  marked <- holdingsMarked s alice "A"
+  let undo = orderedBy (onRecord (courtOrder s)) (reversalOf s RR_Unfreeze "undo-A" freeze)
+      seize = orderedBy (onRecord (courtOrder s)) (continuing freeze (seizeOf s "B" alice 10.0))
+  rejects limited UnacceptedActor [agent] undo marked
+  rejects limited UnacceptedActor [agent] seize marked
+
+  -- Accepted for both actions, the agent can carry the case on.
+  entitled <- withAgents s [(agent, [RA_Seize]), (agent, [RA_Freeze])]
+  apply entitled [agent] seize marked
+  pure ()
+
+-- | A registry can support some of the actions. It rejects the others, and
+-- supporting an action includes its reversal (section 11).
+test_unsupportedActionIsRejected : Script ()
+test_unsupportedActionIsRejected = do
+  s <- setUp [RA_Freeze, RA_Restrict]
+  let alice = accountOf s.alice
+  factory <- factoryOf s
+  factory.supportedActions === [RA_Freeze, RA_Restrict]
+  held <- mint s alice 10.0
+  forA_ [ seizeOf s "A" alice 1.0, disposalOf s RA_Confiscate "A" alice 1.0
+        , disposalOf s RA_Liquidate "A" alice 1.0, disposalOf s RA_Recover "A" alice 1.0 ] $ \command ->
+    rejects s UnsupportedAction [s.court] command held
+  byCourt s (freezeOf s "A" alice (Some 10.0)) held
+  freeze <- effectOf s "A"
+  marked <- holdingsMarked s alice "A"
+  rejects s UnsupportedAction [s.court] (continuing freeze (seizeOf s "B" alice 10.0)) marked
+  byCourt s (reversalOf s RR_Unfreeze "undo-A" freeze) marked
+  pure ()
+
+
+-- Authorities
+--------------
+
+-- | An authority's party is an actor of the command that names it, so nobody
+-- can claim its confirmation.
+test_authorityPartyIsAnActor : Script ()
+test_authorityPartyIsAnActor = do
+  s <- setUp allActions
+  let command = freezeOf s "A" (accountOf s.alice) None
+  rejects s AbsentAuthority [s.regulator] command []
+  rejects s AbsentAuthority [s.registry.admin] command []
+  applied <- apply s [s.registry.admin, s.court] command []
+  applied.receipt.authority === courtOrder s
+  -- Without the party, the attribution rests on the registry's record.
+  recorded <- byRegistry s (freezeOf s "B" (accountOf s.bob) None) []
+  recorded.receipt.authority === onRecord (courtOrder s)
+
+-- | A command names no party but the authority's own as that of the authority.
+-- An enforcement agent that brings the order leaves the party out, and the
+-- receipt does not show the agent's confirmation as the authority's.
+test_agentDoesNotPassForTheAuthority : Script ()
+test_agentDoesNotPassForTheAuthority = do
+  s <- setUp allActions
+  agent <- allocateParty "agent"
+  served <- withAgents s [(agent, allActions)]
+  let command = freezeOf s "A" (accountOf s.alice) None
+      posing = (courtOrder s) with party = Some agent
+  rejects served ForeignAuthorityParty [agent] (orderedBy posing command) []
+  rejects served ForeignAuthorityParty [agent, s.court] (orderedBy posing command) []
+  applied <- apply served [agent] (orderedBy (onRecord (courtOrder s)) command) []
+  (applied.receipt.actors, applied.receipt.authority.party) === ([agent], None)
+
+-- | An actor cannot bring the order of an authority for which the registry
+-- does not accept it, even if it does not claim the authority's confirmation.
+test_actorBringsOrdersOfItsAuthoritiesOnly : Script ()
+test_actorBringsOrdersOfItsAuthoritiesOnly = do
+  s <- setUp allActions
+  byCourt s (freezeOf s "A" (accountOf s.alice) None) []
+  freeze <- effectOf s "A"
+  let undo = orderedBy (onRecord (courtOrder s)) (reversalOf s RR_Unfreeze "undo-A" freeze)
+  rejects s UnacceptedActor [s.regulator] undo []
+  apply s [s.registry.admin] undo []
+  pure ()
+
+-- | An effect ends under the authority that ordered it or under one that the
+-- registry's policy recognizes as superseding it.
+test_effectEndsUnderItsAuthorityOrOneAboveIt : Script ()
+test_effectEndsUnderItsAuthorityOrOneAboveIt = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+      supreme = Authority with party = None; id = "supreme-court.example"; reference = "appeal-1"
+  held <- mint s alice 10.0
+  byCourt s (freezeOf s "A" alice (Some 10.0)) held
+  freeze <- effectOf s "A"
+  marked <- holdingsMarked s alice "A"
+  let undo = reversalOf s RR_Unfreeze "undo-A" freeze
+      seize = continuing freeze (seizeOf s "B" alice 10.0)
+  -- The regulator can neither lift the FREEZE of the court nor carry its case
+  -- on. It can open a case of its own and override the FREEZE.
+  rejects s UnentitledAuthority [s.regulator] (orderedBy (regulatorOrder s) undo) marked
+  rejects s UnentitledAuthority [s.regulator] (orderedBy (regulatorOrder s) seize) marked
+  applied <- apply s [s.registry.admin] (orderedBy supreme undo) marked
+  applied.receipt.authority === supreme
+
+  -- The recognition does not run the other way.
+  apply s [s.registry.admin] (orderedBy supreme (freezeOf s "C" alice None)) []
+  freeze <- effectOf s "C"
+  rejects s UnentitledAuthority [s.court] (reversalOf s RR_Unfreeze "undo-C" freeze) []
+
+
+-- Ids
+------
+
+-- | Check that the registry rejects a command for an id that was used before.
+-- A registry that undertakes this check off the ledger declares so in its
+-- factory (section 5), and then there is nothing to see on the ledger.
+rejectsReuse : IsCommand c => Scenario -> [Party] -> c -> Script ()
+rejectsReuse s actors command = do
+  factory <- factoryOf s
+  when (factory.idUniqueness == IdUniqueness_Enforced) $ rejects s ReusedId actors command []
+
+-- | A `commandId` is used once, by actions and reversals together.
+test_commandIdIsUsedOnce : Script ()
+test_commandIdIsUsedOnce = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+      bob = accountOf s.bob
+  byCourt s (freezeOf s "A" alice None) []
+  rejectsReuse s [s.court] ((freezeOf s "A" bob None) with caseId = "another case")
+  freeze <- effectOf s "A"
+  rejectsReuse s [s.court] (reversalOf s RR_Unfreeze "A" freeze)
+  byCourtWithRegistry s (reversalOf s RR_Unfreeze "undo-A" freeze) []
+  -- The id stays used after its effect has ended, and so does a reversal's.
+  forA_ ["A", "undo-A"] $ \commandId ->
+    rejectsReuse s [s.court] ((freezeOf s commandId bob None) with caseId = "another case")
+  -- The registry has no exception for its own commands.
+  rejectsReuse s [s.registry.admin]
+    (orderedBy (onRecord (courtOrder s)) ((freezeOf s "A" bob None) with caseId = "another case"))
+
+-- | A new case does not take the `caseId` of a case that was started before,
+-- even if that case is closed. A continuing command carries the `caseId` on.
+test_caseIdStartsOneCase : Script ()
+test_caseIdStartsOneCase = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+      bob = accountOf s.bob
+  held <- mint s alice 10.0
+  byCourt s (freezeOf s "A" alice (Some 10.0)) held
+  rejectsReuse s [s.regulator]
+    (orderedBy (regulatorOrder s) ((freezeOf s "B" bob None) with caseId = "case-A"))
+  freeze <- effectOf s "A"
+  applied <- byCourt s (continuing freeze (disposalOf s RA_Confiscate "C" alice 10.0))
+    =<< holdingsMarked s alice "A"
+  applied.receipt.caseId === "case-A"
+  rejectsReuse s [s.court] ((freezeOf s "D" bob None) with caseId = "case-A")
+  -- A commandId and a caseId do not collide.
+  byCourt s ((freezeOf s "case-A" bob None) with caseId = "A") []
+  pure ()
+
+-- | Many ids can be used in any order, and each of them stays used.
+test_everyUsedIdStaysUsed : Script ()
+test_everyUsedIdStaysUsed = do
+  s <- setUp allActions
+  let ids = map show [1 .. 25]
+      command id = restrictOf s id (accountOf s.alice) barSending
+  forA_ ids $ \id -> byCourt s (command id) []
+  forA_ ids $ \id -> do
+    rejectsReuse s [s.court] ((command id) with caseId = "new-" <> id)
+    rejectsReuse s [s.court] ((command ("new-" <> id)) with caseId = "case-" <> id)
+
+-- | Two commands on unrelated accounts that were prepared against the same
+-- state of the ledger are both applied, in a new registry as well. They take
+-- different records of unused ids, unless their ids happen to fall into the
+-- same one.
+test_unrelatedCommandsDoNotConflict : Script ()
+test_unrelatedCommandsDoNotConflict = do
+  s <- setUp allActions
+  let first = RC_Action (freezeOf s "A" (accountOf s.alice) None)
+      second = RC_Action (orderedBy (regulatorOrder s) (freezeOf s "B" (accountOf s.bob) None))
+  accessOfCourt <- commandAccess s.registry first []
+  accessOfRegulator <- commandAccess s.registry second []
+  submit (actAs s.court <> discloseMany accessOfCourt.disclosures)
+    (exerciseFactory accessOfCourt [s.court] first [])
+  submit (actAs s.regulator <> discloseMany accessOfRegulator.disclosures)
+    (exerciseFactory accessOfRegulator [s.regulator] second [])
+  commandsInForce s `yields` ["A", "B"]
+
+-- | An actor cannot pass a used id off as unused, whatever record it brings:
+-- neither another record of the registry nor one that it signs itself. The
+-- records are those of the reference registry.
+test_usedIdIsRejectedWithAnyRecord : Script ()
+test_usedIdIsRejectedWithAnyRecord = do
+  s <- setUp allActions
+  forA_ ["A", "B", "C"] $ \id -> byCourt s (restrictOf s id (accountOf s.alice) barSending) []
+  let command = RC_Action ((restrictOf s "B" (accountOf s.bob) barSending) with caseId = "new")
+  attempts <- accessWithOtherRecords s.registry s.court command
+  forA_ attempts $ \(violation, access) ->
+    mustFail violation (actAs s.court <> discloseMany access.disclosures)
+      (exerciseFactory access [s.court] command [])
+
+-- | An actor cannot get around a check by leaving out a contract that the
+-- registry supplies for it: the state of an account that the command touches,
+-- or a record of unused ids.
+test_commandNeedsEveryContractThatTheRegistrySupplies : Script ()
+test_commandNeedsEveryContractThatTheRegistrySupplies = do
+  s <- setUp allActions
+  held <- mint s (accountOf s.alice) 10.0
+  let command = disposalOf s RA_Confiscate "A" (accountOf s.alice) 10.0
+  attempts <- accessWithoutAContract s.registry (RC_Action command) held
+  forA_ attempts $ \(violation, access) ->
+    mustFail violation (actAs s.court <> discloseMany access.disclosures)
+      (exerciseFactory access [s.court] (RC_Action command) held)
+  byCourt s command held
+  pure ()
+
+
+-- Reading
+----------
+
+-- | Any party can read the factory that is disclosed to it.
+test_factoryIsReadableOnDisclosure : Script ()
+test_factoryIsReadableOnDisclosure = do
+  s <- setUp allActions
+  access <- pendingAccess s.registry
+  mustFail UndisclosedContract (actAs s.stranger) $
+    exerciseCmd access.factoryCid RegulatoryActionFactory_PublicFetch with actors = [s.stranger]
+  factory <- factoryOf s
+  (factory.admin, factory.supportedActions) === (s.registry.admin, allActions)
