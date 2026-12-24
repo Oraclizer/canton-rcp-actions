@@ -3,11 +3,11 @@
 
 -- | The effect contracts of this registry (section 7).
 --
--- An effect contract states what the effect restrained when the contract was
--- created. The guard of the account keeps what has changed since, because an
--- operation such as a transfer changes it without seeing the effect. The two
--- together give what the effect restrains now. For a FREEZE without an amount,
--- neither of them states a quantity.
+-- An effect contract states what the holdings with the mark of the effect
+-- covered when the contract was created. The guard of the account keeps what has
+-- changed since, because an operation such as a transfer changes it without
+-- seeing the effect. The two together give what those holdings cover now. For a
+-- FREEZE without an amount, neither of them states a quantity.
 module RcpActions.Registry.Effect where
 
 import DA.Optional (isSome)

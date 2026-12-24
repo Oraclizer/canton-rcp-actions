@@ -1,6 +1,7 @@
 name: Design question or counterexample
 description: Challenge a rule or a boundary, or show a case that the design handles wrongly
 title: "[Design]: "
+labels: ["design"]
 body:
   - type: input
     id: location

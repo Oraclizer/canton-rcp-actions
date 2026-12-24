@@ -293,6 +293,19 @@ test_outstandingPartsAreServedInTheOrderOfTheCommands = do
   contentsOf s alice `yields`
     [(20.0, ["first"]), (10.0, []), (10.0, ["first"]), (5.0, ["second"]), (5.0, ["second"])]
 
+-- | The order of the commands is the one in which the ledger applied them,
+-- whatever times they state (section 4).
+test_outstandingPartsFollowTheLedgerAndNotTheStatedTimes : Script ()
+test_outstandingPartsFollowTheLedgerAndNotTheStatedTimes = do
+  s <- setUp allActions
+  passTime (hours 2)
+  let alice = accountOf s.alice
+      statedAt commandId requestedAt = (freezeOf s commandId alice (Some 20.0)) with requestedAt
+  byCourtWithRegistry s (statedAt "first" (s.startedAt `addRelTime` hours 1)) []
+  byCourtWithRegistry s (statedAt "second" s.startedAt) []
+  mint s alice 20.0
+  contentsOf s alice `yields` [(20.0, ["first"])]
+
 -- | The amounts of two FREEZE effects add up: a holding counts toward one of
 -- them only.
 test_amountsOfFreezesAddUp : Script ()

@@ -189,6 +189,7 @@ test_emptiedCustodyIsClosedByItsRelease = do
   rejects s NothingRestrained [s.court] (continuing current (disposalOf s RA_Confiscate "C" alice 1.0)) []
   released <- byCourt s (reversalOf s RR_Release "undo-A" current) []
   (length released.events, released.receipt.restrained) === (0, Some 0.0)
+  (released.receipt.source, released.receipt.destination) === (Some custodyAccount, Some alice)
   commandsInForce s `yields` []
 
 -- | A SEIZE can override the custody of another case. When it is released, the
@@ -302,6 +303,23 @@ test_overrideIsReportedToThoseWhoSawTheOverriddenEffect = do
     ((overriding [freeze] (disposalOf s RA_Confiscate "C" alice 10.0)) with meta = noticeWithheld)
     =<< holdingsMarked s alice "A"
   sort quiet.receiptObservers === sort [s.regulator, s.court, s.auditor, s.treasury]
+
+-- | A command takes its input holdings in the order in which it names them.
+-- Whether it has to override an effect therefore depends on that order, and not
+-- on the registry (section 4).
+test_inputHoldingsAreTakenInTheOrderNamed : Script ()
+test_inputHoldingsAreTakenInTheOrderNamed = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+      seize commandId = orderedBy (regulatorOrder s) (seizeOf s commandId alice 40.0)
+  held <- mint s alice 100.0
+  byCourt s (freezeOf s "A" alice (Some 60.0)) held
+  marked <- holdingsMarked s alice "A"
+  free <- holdingsUnmarked s alice
+  rejects s WrongOverrides [s.regulator] (seize "B") (marked ++ free)
+  applied <- apply s [s.regulator] (seize "B") (free ++ marked)
+  applied.receipt.overridden === []
+  contentsOf s alice `yields` [(60.0, ["A"])]
 
 -- | One command can override several effects. The receipt names each of them.
 test_severalEffectsCanBeOverriddenTogether : Script ()

@@ -143,11 +143,12 @@ test_receiptReachesThePartiesConcerned = do
   mapA seesEffect concerned `yields` map (const True) concerned
   mapA seesEffect [s.bob, s.regulator, s.stranger] `yields` [False, False, False]
 
-  -- A disposition concerns the holder and the account credited.
+  -- A disposition concerns the holder and the account credited. It ends the
+  -- custody, so its receipt also reaches those who observed that effect.
   custody <- effectOf s "A"
   inCustody <- holdingsMarked s (custodyAccountOf s alice "A") "A"
   disposed <- byCourt s (continuing custody (disposalOf s RA_Confiscate "B" alice 1.0)) inCustody
-  sort disposed.receiptObservers === sort [s.court, s.alice, s.custodian, s.treasury]
+  sort disposed.receiptObservers === sort (s.treasury :: concerned)
 
 -- | If the order forbids notifying the holder, neither the receipt nor the
 -- effect reaches the owner and the provider of the subject account. The token
@@ -215,6 +216,27 @@ test_withheldNoticeReachesTheCustodianAndTheDestination = do
   openAccount s.registry s.instrumentId kept
   again <- byCourt s ((seizeOf s "C" kept 10.0) with meta = noticeWithheld) =<< mint s kept 10.0
   sort again.receiptObservers === sort [s.court, s.custodian]
+
+-- | The receipt of a command that ends an effect reaches the observers of that
+-- effect, so that the authority that ordered it learns by which act it ended.
+test_endOfAnEffectIsReportedToThoseWhoSawIt : Script ()
+test_endOfAnEffectIsReportedToThoseWhoSawIt = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+      seen commandId = (restrictOf s commandId alice barSending) with observers = [s.auditor]
+      undo commandId = orderedBy (onRecord (courtOrder s)) . reversalOf s RR_Unrestrict ("undo-" <> commandId)
+      reaches applied parties = sort applied.receiptObservers === sort (s.registry.admin :: parties)
+  byCourt s (seen "A") []
+  first <- effectOf s "A"
+  lifted <- apply s [s.registry.admin] (undo "A" first) []
+  lifted `reaches` [s.court, s.auditor, s.alice]
+
+  -- If the order forbids notice, the holder is left out, although it saw the
+  -- effect that ends.
+  byCourt s (seen "B") []
+  second <- effectOf s "B"
+  quiet <- apply s [s.registry.admin] ((undo "B" second) with meta = noticeWithheld) []
+  quiet `reaches` [s.court, s.auditor]
 
 -- | Notice can be withheld for every kind of command that has a subject account.
 test_noticeIsWithheldWhateverTheCommand : Script ()

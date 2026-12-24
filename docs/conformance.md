@@ -30,7 +30,7 @@ The terms that this page and the code use:
 | Effect | A freeze, a restriction, or a custody in force. Each is one contract |
 | Receipt | The typed record of one applied command |
 | Mark | The metadata key and the lock that a frozen or seized holding carries |
-| Outstanding part | The part of the amount of a freeze that no holding covers yet. What the account receives later fills it |
+| Outstanding part | The part of the amount of a freeze that no marked holding covers. What the account receives later fills it |
 | Override | A command of one case takes holdings that an effect of another case restrains, and names that effect |
 | Disposition | A CONFISCATE, a LIQUIDATE, or a RECOVER: an action that moves holdings for good |
 | Custody account | The account that a SEIZE moves holdings into. Its owner is the holder, and its provider is the custodian |
@@ -68,8 +68,8 @@ a contract that the parties do not see, or a missing controller.
   the transaction did, and `appliedAt` is the time that was stated for it;
 - the receipt reaches the actors, the authority's party, the command's
   `observers`, the parties of the accounts involved, and the observers of each
-  overridden effect, without the holder and the provider of its account if the
-  order forbids notice;
+  effect that the command ends or overrides, without the holder and the provider
+  of its account if the order forbids notice;
 - the effect that the command created states the command field by field and as
   `restrained` what the holdings of its account show, and exactly the parties
   that received the receipt see it;
@@ -111,19 +111,21 @@ registry recreates one on its own.
 
 | Requirement | Basis | Tests |
 | --- | --- | --- |
-| MUST NOT apply two commands with the same `commandId`, actions and reversals together | Draft | `test_commandIdIsUsedOnce`, `test_everyUsedIdStaysUsed` |
+| MUST NOT apply two commands with the same `commandId`, actions and reversals together; a command that was rejected or withdrawn leaves its id free | Draft | `test_commandIdIsUsedOnce`, `test_everyUsedIdStaysUsed`, `test_registryRejectsAPendingInstruction`, `test_actorWithdrawsAPendingInstruction` |
 | `commandId` has from 1 to 200 characters and no comma | Draft | `test_commandIdHasAtMost200CharactersAndNoComma` |
 | `instrumentId.admin` MUST be the registry | Draft | `test_instrumentIsOneOfTheRegistry` |
 | The account in scope MUST be a regular account; instrument scope for FREEZE and RESTRICT only | Draft | `test_scopeIsARegularAccountOrForTwoActionsTheInstrument` |
 | `amount` as each action and state of the case requires | Draft | `test_amountSuitsTheCommand`, `test_dispositionFromCustodyStatesNoAmount` |
 | `custodian`, `destination`, and `restriction` for the actions they belong to and for no other; a restriction bars something | Draft | `test_fieldsAreNamedForTheActionsTheyBelongTo` |
 | The custodian MUST NOT be the owner of the subject account | Draft | `test_holderIsNotItsOwnCustodian` |
-| The destination MUST NOT belong to the owner of the subject account and MUST NOT be a custody account | Draft | `test_moveBetweenAccountsOfOneOwnerIsNoDisposition`, `test_dispositionFromCustodyCreditsAnotherHolder`, `test_custodyAccountReceivesNothingElse` |
+| The destination MUST be a regular account, MUST NOT belong to the owner of the subject account, and MUST NOT be a custody account; only a CONFISCATE MAY name the burn account instead | Draft | `test_moveBetweenAccountsOfOneOwnerIsNoDisposition`, `test_dispositionFromCustodyCreditsAnotherHolder`, `test_custodyAccountReceivesNothingElse`, `test_confiscateToTheBurnAccountCancelsHoldings` |
 | `caseId` has from 1 to 200 characters | Draft | `test_caseIdHasFrom1To200Characters` |
 | `overrides` belongs to commands that move holdings | Draft | `test_overrideOfAnUnaffectedEffectIsRejected` |
 | The receipt states the `provenance` of the command | Draft | Every command; `test_receiptAndEffectStateTheCommand`, `test_receiptOfAReversalStatesWhatTheReversalNames` |
 | `provenance` MUST be an algorithm prefix and a hex digest | Draft | `test_provenanceIsAPrefixedHexDigest` |
 | MUST reject a command whose `requestedAt` is in the future, older than the tolerance that the registry documents, or before the `since` of an effect that the command names | Draft | `test_commandStatesATimeWithinTheTolerance`, `test_commandIsNotBeforeTheEffectsThatItNames`, `test_invalidCommandDoesNotBecomePending` |
+| The tolerance SHOULD leave room for external signing | Draft | Not covered: the registry chooses it. In the reference registry it is a field of the policy |
+| The ledger, and not the times that commands state, tells which of them came first | Draft | `test_outstandingPartsFollowTheLedgerAndNotTheStatedTimes` |
 | A registry that completes a pending instruction states the time of completion, not before the `requestedAt` of the command, and checks it likewise | Draft | `test_completionStatesItsOwnTime` |
 | The receipt states as `appliedAt` that time or, for a command applied at once, `requestedAt` | Draft | Every command |
 | MUST reject a command at its `executeBefore` or after it | Draft | `test_commandIsRejectedAtItsDeadline`, `test_completionIsSubjectToTheRulesForCommands` |
@@ -132,21 +134,24 @@ registry recreates one on its own.
 | The reversal MUST be the one paired with the action of the effect | Draft | `test_everyCommandInEveryStateFollowsTheTable` |
 | MUST archive every holding in `inputHoldingCids`, so that a command conflicts with any other use of them | Draft | Every command; `test_commandConflictsWithAnotherUseOfItsInputs` |
 | The input holdings are holdings that the command acts on (section 9) | Draft | `test_freezeNamesHoldingsOfItsSubjectOnly`, `test_continuingCommandTakesEverythingTheEffectRestrains`, `test_unfreezeNamesExactlyTheMarkedHoldings` |
-| A command that moves an amount fails unless its input holdings cover it, and what exceeds it returns to the account | Draft | `test_inputsHaveToCoverTheAmount`, `test_dispositionMovesHoldingsToAnotherHolderForGood` |
+| A command that moves an amount takes its input holdings in the order given and fails unless they cover it | Draft | `test_inputHoldingsAreTakenInTheOrderNamed`, `test_inputsHaveToCoverTheAmount` |
+| The rest returns to the account and keeps the lock of its input holding, if any, unless the contract that the lock served no longer holds it | Draft | `test_dispositionMovesHoldingsToAnotherHolderForGood`, `test_commandThatMovesHoldingsPrevailsOverAnotherLock`. The exception is not covered: no contract of the reference registry holds a holding under a lock |
 | A command that changes no holding takes no input holdings | Draft | `test_commandsThatChangeNoHoldingTakeNoInputs` |
 | A command and its consequences happen in one transaction | Draft | Every command (all of them are read from the command's own transaction) |
 | A command that fails changes nothing | Ledger | `test_failedCommandChangesNothing` |
 | `commandId` and `caseId` MUST NOT encode facts of the case or personal data | Draft | Not covered: a duty of whoever chooses the ids, which the ledger cannot judge |
+| MUST reject a command whose fields break any other rule of the section | Draft | The tests that the rows above name. The rule that this row excepts is the one in the row before it |
 
 ## Section 5: Authorization and authority
 
 | Requirement | Basis | Tests |
 | --- | --- | --- |
-| MUST reject a command whose actors the registry does not accept for the action and the instrument | Draft | `test_registryDecidesWhichActorsItAccepts`, `test_acceptanceIsPerAction`, `test_instrumentIsOneOfTheRegistry` |
+| MUST reject a command unless the registry accepts every one of its actors for the action or the reversal and for the instrument | Draft | `test_registryDecidesWhichActorsItAccepts`, `test_acceptanceIsPerAction`, `test_instrumentIsOneOfTheRegistry` |
 | A command has at least one actor | Ledger | `test_commandNeedsAnActor` |
 | MAY reject a command for the observers or the custodian that it names | Draft | Not covered: the reference registry makes no use of this |
 | MUST NOT reject a command of an actor that it accepts because it comes with neither input holdings nor a choice context: the command is applied, or it becomes a pending instruction that the actors can see | Draft | `test_everyCommandCanBeLeftToTheRegistry`, `test_registryCompletesAPendingInstruction` |
 | SHOULD make such actors observers of its factory | Draft | `test_acceptedActorsSeeTheFactory` |
+| Actors MUST only use a factory that the admin of the instrument has signed | Draft | Not covered: a duty of actors |
 | A command that breaks a rule which needs no holdings does not become pending | Registry | `test_invalidCommandDoesNotBecomePending` |
 | MAY supply the actors with what lets a command apply at once | Draft | Every command by an authority runs on contracts that are disclosed to it |
 | An actor cannot get around a check by leaving out a contract that the registry supplies | Registry | `test_commandNeedsEveryContractThatTheRegistrySupplies` |
@@ -197,24 +202,28 @@ the current state is rejected, and a closed case accepts no command.
 | A command that continues an effect ends it, a RESTRICT included | Draft | Every command; `test_confiscationEndsTheRestrictionThatItContinues`, `test_freezeReplacesTheRestrictionThatItContinues` |
 | A closed case accepts no command | Draft | `test_everyCommandInEveryStateFollowsTheTable` (the effect that a command would have to name is gone), `test_caseIdStartsOneCase` |
 | MUST reject a command that continues a FREEZE or a custody unless its input holdings are all that the effect restrains | Draft | `test_continuingCommandTakesEverythingTheEffectRestrains`, `test_continuedFreezeTakesWhatItRestrainsWithoutAMark`, `test_continuingAFreezeWithoutAnAmountTakesLockedHoldingsToo` |
-| The registry is among the actors, directly or by completing a pending instruction, of a command that continues a FREEZE with an outstanding part, or that ends a FREEZE without an amount of which the registry keeps no quantity, its UNFREEZE included | Draft | `test_onlyTheRegistryVouchesForUnmarkedHoldings`, `test_onlyTheRegistryVouchesForTheEndOfAFreezeWithoutAnAmount`, `test_reversalCanBeLeftToTheRegistry` |
-| Where credits do not conflict with such a command, a holding that reaches the account after the registry has prepared it counts as received after it | Draft | `test_markOfAnEndedFreezeRestrainsNothing` |
+| The registry MUST be among the actors, directly or by completing a pending instruction, of a command that continues a FREEZE with an outstanding part, or that ends a FREEZE without an amount of which the registry keeps no quantity, its UNFREEZE included | Draft | `test_onlyTheRegistryVouchesForUnmarkedHoldings`, `test_onlyTheRegistryVouchesForTheEndOfAFreezeWithoutAnAmount`, `test_reversalCanBeLeftToTheRegistry` |
+| Where credits do not conflict with such a command or with an UNFREEZE, a holding that reaches the account after the registry has prepared the command counts as received after it | Draft | `test_markOfAnEndedFreezeRestrainsNothing` |
 | A command that continues a FREEZE moves what that FREEZE restrains and not what an earlier one is due | Draft | `test_continuingALaterFreezeLeavesTheEarlierItsPart` |
-| MUST reject a command that continues a FREEZE that restrains no holding | Draft | `test_freezeWithoutHoldingsContinuesIntoNoSeizure` |
-| The outstanding part of a FREEZE ends with it, and a new FREEZE applied beforehand keeps it frozen | Draft | `test_seizureEndsTheOutstandingPartOfItsFreeze` |
+| MUST reject a command that continues a FREEZE or a custody that restrains no holding | Draft | `test_freezeWithoutHoldingsContinuesIntoNoSeizure`, `test_emptiedCustodyIsClosedByItsRelease` |
+| When a continuing command ends a FREEZE that restrains less than its amount, the rest is no longer restrained, and a new FREEZE applied beforehand keeps it frozen | Draft | `test_seizureEndsTheOutstandingPartOfItsFreeze` |
+| An order that adds nothing to an earlier freeze MAY be applied with the quantity it is to hold once that freeze ends; until then its outstanding part restrains later receipts | Draft | `test_exampleOfSection7` |
 | Different cases MAY hold effects on the same subject, and orders share a reference across cases | Draft | `test_oneOrderRunsThroughSeveralCases`, `test_amountsOfFreezesAddUp`, `test_restrictionsOfDifferentCasesAddUp` |
 | MUST NOT move a holding that a FREEZE or SEIZE of another case restrains unless `overrides` lists it | Draft | `test_overriddenFreezeKeepsItsAmount`, `test_freezeWithoutAnAmountCanBeOverridden`, `test_unmarkedHoldingsUnderAFreezeNeedTheOverride`, `test_custodyCanBeOverridden`, `test_severalEffectsCanBeOverriddenTogether` |
 | `overrides` lists the effects of other cases that restrain what the command moves, and nothing else; an effect that restrains only what returns to the account is not overridden | Draft | `test_overrideOfAnUnaffectedEffectIsRejected`, `test_effectThatRestrainsTheRestIsNotOverridden`, `test_forgedEffectCannotBeOverridden`, `test_freezeOfFrozenHoldingsOverridesNothing` |
+| MAY tell the actors of a rejected command the `commandId` of an effect that they do not know of | Draft | Not covered: it is off the ledger |
 | Of a holding that an effect restrains in part, the unrestrained part moves first | Draft | `test_commandTakesTheFreePartOfAHoldingFirst` |
 | Overridden effects are recreated with their `amount` and their new `restrained`, and the receipt names them | Draft | Every command; `test_overriddenFreezeKeepsItsAmount`, `test_custodyCanBeOverridden`, `test_severalEffectsCanBeOverriddenTogether` |
 | An overridden FREEZE restrains the part it lost again | Draft | `test_overriddenFreezeKeepsItsAmount` (from other holdings and later receipts), `test_overriddenFreezeRegainsFromTheOtherInputs` (in the same transaction) |
 | RESTRICT effects and instrument-scope effects bar no command | Draft | `test_restrictionsBarNoCommand` |
+| Informative: how typical orders run as commands. A designation of a holder is a FREEZE without an amount for each account and instrument that it reaches. An order that is raised is a further FREEZE in a second case under the same reference. Taking everything in an account whose balance the authority cannot see is a FREEZE without an amount and a SEIZE that continues it. A forfeiture of part of a custody is a CONFISCATE in a new case that overrides the custody, followed by the RELEASE. A higher court lifts a freeze by an UNFREEZE under its own authority, where the policy of the registry recognizes it | Draft | `test_oneOrderRunsThroughSeveralCases`, `test_continuingAFreezeWithoutAnAmountTakesLockedHoldingsToo`, `test_custodyCanBeOverridden`, `test_effectEndsUnderItsAuthorityOrOneAboveIt`. Two further examples of the draft are not covered, because the reference registry offers no redemption: a fund position that is redeemed after a LIQUIDATE, and a bond that is redeemed after the UNFREEZE of its account |
 
 ## Section 7: Effects
 
 | Requirement | Basis | Tests |
 | --- | --- | --- |
 | FREEZE, RESTRICT, and SEIZE each create one effect, signed by the registry, which is active exactly while the restraint is in force | Draft | Every command; `test_everyCommandInEveryStateFollowsTheTable`, `test_effectIsReadableOnDisclosure` |
+| Consumers MUST only consider effects that the admin of the instrument has signed | Draft | Not covered: a duty of consumers. [Read enforcement](reading-enforcement.md) shows the check |
 | MUST enforce every effect, marked or not | Draft | `test_freezeWithoutAnAmountRestrainsEveryHolding`, `test_nothingLeavesAnAccountWhileAPartIsOutstanding`, `test_holdingWithAnotherLockIsRestrainedWithoutAMark` |
 | An owner cannot get around an effect with the contracts that it submits | Draft | `test_ownerCannotLeaveOutOrReplaceTheStateOfAnAccount`, `test_nothingIsOpenedTwice` |
 | Metadata key and lock of a marked holding; both go when the list becomes empty | Draft | Every command; `test_freezeWithAnAmountRestrainsThatAmountAndNoMore`, `test_seizeMovesHoldingsIntoCustodyOfTheHoldersOwn` |
@@ -222,36 +231,36 @@ the current state is rejected, and a closed case accepts no command.
 | MUST NOT recreate a holding with another lock in order to mark it; marks it once that lock ends | Draft | `test_holdingWithAnotherLockIsRestrainedWithoutAMark`, `test_onlyRestrainedHoldingsAreMarked` |
 | MUST reject a FREEZE or UNFREEZE that names a holding with another lock | Draft | `test_holdingWithAnotherLockIsRestrainedWithoutAMark` |
 | Commands that move holdings are not subject to that rule | Draft | `test_commandThatMovesHoldingsPrevailsOverAnotherLock`, `test_restOfALockedHoldingIsRestrainedWithoutAMark` |
-| FREEZE of an account: MUST reject a transfer that consumes a restrained holding | Draft | `test_freezeWithAnAmountRestrainsThatAmountAndNoMore`, `test_freezeWithoutAnAmountRestrainsEveryHolding`, `test_nothingLeavesAnAccountWhileAPartIsOutstanding` |
+| FREEZE of an account: MUST reject a transfer that consumes a holding it restrains, even in part | Draft | `test_freezeWithAnAmountRestrainsThatAmountAndNoMore`, `test_freezeWithoutAnAmountRestrainsEveryHolding`, `test_nothingLeavesAnAccountWhileAPartIsOutstanding` |
 | It also bars a merge or a split of a restrained holding by the owner or the provider | Draft | `test_holdingsWithTheSameMarksAreMerged` (the owner can neither merge nor split by a transfer to its own account, and cannot use the choice of the registry; no test tries the provider) |
 | With `amount = None`, restrains every holding, later receipts included | Draft | `test_freezeWithoutAnAmountRestrainsEveryHolding` |
 | SHOULD mark the holdings that a FREEZE restrains | Draft | `test_freezeWithoutAnAmountRestrainsEveryHolding`, `test_mintUnderAFreezeArrivesMarked`, `test_onlyRestrainedHoldingsAreMarked` |
 | With `amount = Some q`, restrains holdings totaling `q`, splitting a holding if needed | Draft | `test_freezeWithAnAmountRestrainsThatAmountAndNoMore`, `test_freezeLargerThanTheBalanceRestrainsLaterReceipts` |
-| A FREEZE prefers holdings that carry no lock | Draft | `test_freezePrefersHoldingsWithoutAnotherLock` |
+| A FREEZE prefers holdings that carry no other lock | Draft | `test_freezePrefersHoldingsWithoutAnotherLock` |
 | A command that creates or enlarges an outstanding part is applied by the registry or completed as a pending instruction | Draft | `test_onlyTheRegistryLeavesAPartOutstanding`, `test_overriddenFreezeKeepsItsAmount` |
 | The amounts of several FREEZE effects add up, and a holding counts toward one of them | Draft | `test_amountsOfFreezesAddUp`, `test_freezeWithoutAnAmountOverlapsAnyOther`, `test_continuingALaterFreezeLeavesTheEarlierItsPart`, `test_amountsAddUpThroughoutALongHistory` |
 | Outstanding parts take what is received, released, or left after an override, in the order of the FREEZE commands | Draft | `test_outstandingPartsAreServedInTheOrderOfTheCommands`, `test_freezeLargerThanTheBalanceRestrainsLaterReceipts`, `test_overriddenFreezeKeepsItsAmount`, `test_continuingALaterFreezeLeavesTheEarlierItsPart`, `test_amountsAddUpThroughoutALongHistory` |
-| The view states as `restrained` what the effect restrains, and trails until the registry recreates the effect | Draft | `test_exampleOfSection7`, `test_receiptAndEffectStateTheCommand` |
-| The example table | Draft | `test_exampleOfSection7` |
-| A FREEZE with an amount counts a holding that carries another lock in its outstanding part until that lock ends, and nothing leaves the account meanwhile | Draft | `test_holdingWithAnotherLockIsRestrainedWithoutAMark`, `test_restOfALockedHoldingIsRestrainedWithoutAMark`, `test_nothingLeavesAnAccountWhileAPartIsOutstanding` |
+| The view states as `restrained` what the holdings with the mark of the effect cover, and trails until the registry recreates the effect | Draft | `test_exampleOfSection7`, `test_receiptAndEffectStateTheCommand` |
+| Informative: an example with two freezes of one account, A of 100 and then B of 50, which gives what each of them covers and leaves outstanding as the account receives holdings and as A is lifted | Draft | `test_exampleOfSection7` |
+| A FREEZE with an amount counts a holding that carries another lock in its outstanding part until that lock ends. Until the registry has marked what is due, it treats every holding without the mark of a FREEZE with an amount as restrained up to the outstanding part | Draft | `test_holdingWithAnotherLockIsRestrainedWithoutAMark`, `test_restOfALockedHoldingIsRestrainedWithoutAMark`, `test_nothingLeavesAnAccountWhileAPartIsOutstanding` |
 | Receiving under a FREEZE: the increase is restrained up to the outstanding part, and SHOULD arrive marked | Draft | `test_freezeLargerThanTheBalanceRestrainsLaterReceipts`, `test_mintUnderAFreezeArrivesMarked`, `test_releaseIntoAFrozenAccountArrivesMarked` |
 | Holdings that only replace holdings of the account, as in a split, a merge, a marking, or the change of a transfer, are not received and keep the restraints of those they replace | Draft | `test_changeOfATransferIsNoReceipt`, `test_holdingsWithTheSameMarksAreMerged`, `test_overriddenFreezeKeepsItsAmount` |
 | RESTRICT of an account: MUST reject transfers from it or to it, a transfer from the account to itself included, and changes no holding | Draft | `test_restrictOnSendingBarsTransfersFromTheAccount`, `test_restrictOnReceivingBarsTransfersToTheAccount`, `test_restrictionsOfDifferentCasesAddUp` |
 | A mint counts as a delivery, so what bars receiving bars a mint to the account as well | Draft | `test_restrictOnReceivingBarsTransfersToTheAccount`, `test_instrumentFreezeBarsEveryTransfer` |
 | SEIZE: owner, provider, and id of the custody account; the holdings are marked; the view states `amount` and `restrained` | Draft | Every command; `test_seizeMovesHoldingsIntoCustodyOfTheHoldersOwn`, `test_seizeOfAFrozenAmountStatesWhatItMoved`, `test_accountWithAProvider` |
 | A holding that carried another lock keeps it through custody, and a RELEASE returns the holding with it, unless it has ended | Draft | `test_releasePutsTheOtherLockBack`, `test_otherLockLastsThroughASecondCustody`, `test_continuingAFreezeWithoutAnAmountTakesLockedHoldingsToo` |
-| Custody holdings move only under their own case or an override, and a custody account receives holdings only through commands | Draft | `test_seizeMovesHoldingsIntoCustodyOfTheHoldersOwn`, `test_custodyCanBeOverridden`, `test_releaseWaitsForAFreezeOfTheCustodyAccount`, `test_custodyAccountReceivesNothingElse` |
+| Custody holdings move only under their own case or an override | Draft | `test_seizeMovesHoldingsIntoCustodyOfTheHoldersOwn`, `test_custodyCanBeOverridden`, `test_releaseWaitsForAFreezeOfTheCustodyAccount` |
+| Account ids under `cip-<nr>/custody/` are reserved for custody accounts, which no ordinary operation opens or credits | Draft | `test_custodyAccountReceivesNothingElse`, `test_custodyAccountIsNotOpenedByHand` |
 | When a command of another case returns holdings to a custody account, the view of that custody trails as that of a FREEZE with an amount does | Draft | `test_holdingsReturnToTheCustodyTheyWereTakenFrom` |
 | A FREEZE of another case does not follow holdings into custody | Draft | `test_freezeWithoutAnAmountCanBeOverridden` |
 | CONFISCATE, LIQUIDATE, RECOVER: move the amount, or everything that the effect restrains, to the destination | Draft | Every command; `test_dispositionMovesHoldingsToAnotherHolderForGood`, `test_dispositionFromCustodyClosesTheCase` |
 | A CONFISCATE MAY credit the burn account | Draft | `test_confiscateToTheBurnAccountCancelsHoldings` |
 | Moved holdings arrive unmarked and without any lock they carried, unless a FREEZE restrains them on arrival | Draft | `test_dispositionMovesHoldingsToAnotherHolderForGood`, `test_dispositionEndsTheOtherLock`, `test_dispositionIntoAFrozenAccountArrivesMarked` |
-| UNFREEZE takes the effect off every holding that carries its mark; what it releases serves outstanding parts | Draft | `test_unfreezeNamesExactlyTheMarkedHoldings`, `test_exampleOfSection7` |
+| UNFREEZE names exactly the holdings that carry the mark of its effect and takes the effect off them; what it releases serves outstanding parts | Draft | `test_unfreezeNamesExactlyTheMarkedHoldings`, `test_exampleOfSection7` |
 | RELEASE returns the custody holdings to the account recorded in the effect, which receives them like any others | Draft | `test_releaseReturnsTheHoldingsToTheHolder`, `test_releaseReturnsToTheAccountThatTheEffectRecords`, `test_releaseIntoAFrozenAccountArrivesMarked`, `test_holdingsReturnToTheCustodyTheyWereTakenFrom` |
-| If that account is a custody account whose SEIZE has ended, the holdings go on to the account that SEIZE took them from | Draft | `test_returnedHoldingsPassThroughACustodyThatHasEnded`, `test_returnedHoldingsPassThroughSeveralCustodiesThatHaveEnded` |
+| If that account is a custody account, the lists of the holdings name again the SEIZE they were taken from. Past every SEIZE that has ended, they go on to the account it took them from | Draft | `test_holdingsReturnToTheCustodyTheyWereTakenFrom`, `test_returnedHoldingsPassThroughACustodyThatHasEnded`, `test_returnedHoldingsPassThroughSeveralCustodiesThatHaveEnded` |
 | A RELEASE of a custody that overrides have emptied moves nothing and closes the case | Draft | `test_emptiedCustodyIsClosedByItsRelease` |
-| Such a custody accepts no disposition | Registry | `test_emptiedCustodyIsClosedByItsRelease` |
-| A reversal overrides nothing: a RELEASE waits for an effect of another case on the custody holdings | Draft | `test_releaseWaitsForAFreezeOfTheCustodyAccount` |
+| A reversal overrides nothing: MUST NOT apply a RELEASE while an effect of another case restrains the custody holdings | Draft | `test_releaseWaitsForAFreezeOfTheCustodyAccount` |
 | Each reversal archives its effect | Draft | Every command |
 | Instrument scope: MUST reject every transfer that the effect bars, for every account, and changes no holding | Draft | `test_instrumentFreezeBarsEveryTransfer`, `test_instrumentRestrictionBarsSendingOrReceiving`, `test_effectsReachOneInstrumentOnly` |
 | MUST NOT disclose an effect to a party only because it credits the account | Draft | `test_senderToAFrozenAccountSeesNoEffect`, `test_senderIsGivenNoEffectToRead` |
@@ -271,10 +280,12 @@ the current state is rejected, and a closed case accepts no command.
 | --- | --- | --- |
 | MUST record one receipt for every applied command, in its transaction | Draft | Every command |
 | Contents of the receipt (section 9) | Draft | Every command; `test_receiptAndEffectStateTheCommand`, `test_receiptOfAReversalNamesTheCommandItEnds`, `test_receiptOfAReversalStatesWhatTheReversalNames`, `test_effectAndReceiptsStateWhatARestrictionBars` |
+| The receipt of an UNRESTRICT states the restriction that it lifts. That of a RELEASE states the custody account as `source` and, as `destination`, the account credited or, if the custody is empty, the account in scope | Draft | Every command; `test_effectAndReceiptsStateWhatARestrictionBars`, `test_emptiedCustodyIsClosedByItsRelease` |
 | The observers of the receipt MUST include the actors, the authority's party, and the command's `observers`, and SHOULD include the parties of each account it names | Draft | Every command; `test_receiptReachesThePartiesConcerned`, `test_accountWithAProvider` |
-| They SHOULD include the observers of each effect that the command overrides | Draft | Every command; `test_overrideIsReportedToThoseWhoSawTheOverriddenEffect` |
-| If the order forbids notice, which a command says with the key `cip-<nr>/reg-withhold-notice`, the owner and the provider of the subject account are left out. A custodian and the parties of a destination still receive the receipt | Draft | Every command; `test_noticeToTheHolderCanBeWithheld`, `test_withheldNoticeReachesTheCustodianAndTheDestination`, `test_noticeIsWithheldWhateverTheCommand` |
+| They SHOULD include the observers of each effect that the command ends or overrides | Draft | Every command; `test_endOfAnEffectIsReportedToThoseWhoSawIt`, `test_overrideIsReportedToThoseWhoSawTheOverriddenEffect` |
+| If the order forbids notice, which a command says with the key `cip-<nr>/reg-withhold-notice`, the owner and the provider of the subject account, and of the account of each effect that the command overrides, are left out unless they have another part in the command, as a custodian or a party of the destination has | Draft | Every command; `test_noticeToTheHolderCanBeWithheld`, `test_withheldNoticeReachesTheCustodianAndTheDestination`, `test_noticeIsWithheldWhateverTheCommand` |
 | MUST reject a command that gives that key another value than `true` | Draft | `test_otherValueOfTheNoticeKeyIsRejected` |
+| MUST reject a command with that key from an actor from which the registry does not accept it, and not apply it with notice | Draft | Not covered: the reference registry accepts it from every actor whose command it accepts, so it has none to reject |
 | MAY record a receipt again in a later transaction for parties it left out | Draft | `test_receiptCanBeRecordedAgainForAPartyLeftOut` |
 | Recording a receipt SHOULD have no other effect | Draft | `test_receiptCanBeRecordedAgainForAPartyLeftOut` |
 | Effects have the observers of the receipt, also when they are recreated | Draft | Every command; `test_receiptReachesThePartiesConcerned`, `test_overriddenEffectKeepsItsObservers` |
@@ -291,10 +302,10 @@ the current state is rejected, and a closed case accepts no command.
 | --- | --- | --- |
 | `cip-<nr>/xd-` metadata on a command reaches its effect and its receipt | Draft | Every command; `test_receiptAndEffectStateTheCommand` |
 | A registry MAY support a subset of the actions, each with its reversal | Draft | `test_unsupportedActionIsRejected` |
-| A registry whose instruments support different actions exposes one factory for each such group of instruments | Draft | `test_instrumentIsOneOfTheRegistry` (a factory rejects a command on an instrument that it does not cover) |
+| A registry whose instruments support different actions exposes one factory for each such group of instruments, which the view of the factory names | Draft | `test_factoryNamesTheInstrumentsThatItCovers`, `test_instrumentIsOneOfTheRegistry` (a factory rejects a command on an instrument that it does not cover) |
 | The factory can be read, with the actions it supports | Draft | `test_factoryIsReadableOnDisclosure`, `test_unsupportedActionIsRejected` |
-| SHOULD list `splice-api-token-regulatory-v1` in the `supportedApis` of each instrument that a factory covers | Draft | Not covered: the token metadata API is off the ledger |
-| MUST apply as a command every operation that executes an order with the legal effect of an action that the factory lists; SHOULD apply a bar that rests on a monitoring or review status as a FREEZE or a RESTRICT | Draft | Not covered: a duty of the registry, which the ledger cannot judge |
+| SHOULD list `splice-api-token-regulatory-v1`, with the minor version of the package, in the `supportedApis` of each instrument that a factory covers | Draft | Not covered: the token metadata API is off the ledger |
+| MUST apply as a command every operation that executes an order with the legal effect of an action that the factory lists; SHOULD apply a bar that rests on a monitoring or review status as a FREEZE or a RESTRICT, whose `authority` is the body that decided on the bar | Draft | Not covered: a duty of the registry, which the ledger cannot judge |
 
 ## Security considerations
 
@@ -329,7 +340,7 @@ standard, and what keeps its guards and marks sound.
 | A transfer states an amount that its input holdings cover, and it keeps its time bounds | Token standard | `test_transferStatesWhatItMoves`, `test_transferKeepsItsTimeBounds` |
 | The provider of an account sees its holdings, and that of the sending account sees a transfer | Token standard | `test_providerSeesHoldingsAndTransfersOfItsAccounts` |
 | The transfer factory can be read by a party to whom it is disclosed | Token standard | `test_transferFactoryIsReadableOnDisclosure` |
-| An account and an instrument have one guard each, and only a SEIZE opens a custody account | Registry | `test_nothingIsOpenedTwice`, `test_custodyAccountIsNotOpenedByHand` |
+| An account and an instrument have one guard each | Registry | `test_nothingIsOpenedTwice` |
 | Locks outside the CIP have a deadline, which is absolute, and are not placed where a FREEZE needs room for its mark | Registry | `test_locksAreIssuedWhereTheyCanBeKept` |
 | Only restrained holdings without another lock are marked | Registry | `test_onlyRestrainedHoldingsAreMarked` |
 | Holdings can be merged if they carry the same marks | Registry | `test_holdingsWithTheSameMarksAreMerged` |

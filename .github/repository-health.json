@@ -18,6 +18,7 @@
     "docs/reading-enforcement.md",
     "docs/reference-registry.md",
     "docs/rcp.md",
+    "docs/other-networks.md",
     "docs/trust-boundaries.md",
     "daml/splice-api-token-regulatory-v1/README.md",
     "daml/rcp-actions-registry/README.md",
@@ -30,6 +31,7 @@
     "scripts/install-daml-sdk.sh",
     "scripts/test-on-canton.sh",
     ".github/scripts/verify-conformance.mjs",
+    ".github/workflows/canton.yml",
     ".github/workflows/release.yml"
   ],
   "facts": [
