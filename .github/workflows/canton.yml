@@ -1,0 +1,44 @@
+name: Whole suite on Canton
+
+# CI runs one test from each module on a Canton sandbox. This workflow runs all
+# of them there. It takes about half an hour, so it is started by hand.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: canton-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  suite:
+    name: suite
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Check out the source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install a JDK
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install the Daml SDK
+        run: ./scripts/install-daml-sdk.sh
+
+      - name: Build the packages
+        run: |
+          ./scripts/fetch-token-standard.sh
+          dpm build --all
+
+      - name: Compare the package ids with daml/package-ids.lock
+        run: ./scripts/check-package-ids.sh
+
+      - name: Run the whole suite on a Canton sandbox
+        run: ./scripts/test-on-canton.sh --all
