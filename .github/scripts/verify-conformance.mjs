@@ -196,10 +196,9 @@ if (output !== undefined) {
 // that another package defines, so this reads the record itself.
 function checkUse(record) {
   // Choices that no test needs to use. Every template has the choice Archive.
-  // The registry does not use it on these three, and no requirement is about it.
+  // The registry does not use it on these two, and no requirement is about it.
   const exempt = new Set([
     "rcp-actions-registry:RcpActions.Registry.EnforcementRules:EnforcementRules:Archive",
-    "rcp-actions-registry:RcpActions.Registry.EnforcementRules:PendingInstruction:Archive",
     "rcp-actions-registry:RcpActions.Registry.TokenRules:TokenRules:Archive",
   ]);
 

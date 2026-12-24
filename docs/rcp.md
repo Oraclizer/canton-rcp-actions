@@ -52,7 +52,9 @@ actions on Canton Network Token Standard V2:
   authority, and the order.
 
 The proposal restates every definition, so it does not depend on ERC-8319, and
-an action means the same on both networks.
+an action has the same legal effect on both networks. RESTRICT covers fewer
+limits here: it bars sending, receiving, or both, and leaves others, such as a
+trading limit, to a later version.
 
 RCP neither grants nor judges regulatory authority. The order behind an action
 comes from a legal process outside the ledger. The ledger records which action

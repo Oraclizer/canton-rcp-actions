@@ -95,6 +95,36 @@ test_freezeWithoutAnAmountCanBeOverridden = do
   byCourtWithRegistry s (reversalOf s RR_Unfreeze "undo-A" current) =<< holdingsMarked s alice "A"
   contentsOf s alice `yields` [(70.0, [])]
 
+-- | An authority can override what it has ordered in another case, and one
+-- above it can do so too. For any other authority the registry accepts an
+-- override only if its policy allows it (section 5).
+test_overrideIsAcceptedWhereThePolicyAllowsIt : Script ()
+test_overrideIsAcceptedWhereThePolicyAllowsIt = do
+  base <- setUp allActions
+  s <- withPolicy base (base.policy with mayOverride = [])
+  let alice = accountOf s.alice
+      -- The FREEZE has another contract after each override.
+      seizing commandId = do
+        freeze <- effectOf s "A"
+        marked <- holdingsMarked s alice "A"
+        pure (overriding [freeze] (seizeOf s commandId alice 10.0), marked)
+  byCourt s (freezeOf s "A" alice None) =<< mint s alice 100.0
+  (seize, marked) <- seizing "B"
+  rejects s UnentitledOverride [s.regulator] (orderedBy (regulatorOrder s) seize) marked
+  byCourt s seize marked
+  (seize, marked) <- seizing "C"
+  apply s [s.registry.admin] (orderedBy supremeCourtOrder seize) marked
+
+  allowing <- withPolicy s (s.policy with mayOverride = [("regulator.example", "court.example")])
+  (seize, marked) <- seizing "D"
+  applied <- byRegulator allowing seize marked
+  applied.receipt.overridden === ["A"]
+  -- What the policy allows the regulator, it does not allow the court.
+  byRegulator allowing (freezeOf s "E" (accountOf s.bob) None) []
+  freeze <- effectOf s "E"
+  rejects allowing UnentitledOverride [s.court]
+    (overriding [freeze] (seizeOf s "F" (accountOf s.bob) 10.0)) []
+
 -- | A FREEZE restrains holdings that do not carry its mark yet, so they need
 -- the override as well.
 test_unmarkedHoldingsUnderAFreezeNeedTheOverride : Script ()
@@ -133,13 +163,16 @@ test_custodyCanBeOverridden = do
   statementOf s "A" `yields` (Some 80.0, Some 30.0)
   contentsOf s custodyAccount `yields` [(30.0, ["A"])]
 
-  -- The rest is released to the holder.
+  -- The rest is released to the holder, and the receipt states that quantity,
+  -- which is less than the amount of the effect.
   current <- effectOf s "A"
-  byCourt s (reversalOf s RR_Release "undo-A" current) =<< holdingsMarked s custodyAccount "A"
+  released <- byCourt s (reversalOf s RR_Release "undo-A" current)
+    =<< holdingsMarked s custodyAccount "A"
+  released.receipt.restrained === Some 30.0
   contentsOf s alice `yields` [(30.0, []), (20.0, [])]
 
 -- | A custody that other cases have emptied has nothing left to dispose of. It
--- is closed by a RELEASE.
+-- is closed by a RELEASE, which returns nothing and says so.
 test_emptiedCustodyIsClosedByItsRelease : Script ()
 test_emptiedCustodyIsClosedByItsRelease = do
   s <- setUp allActions
@@ -155,7 +188,7 @@ test_emptiedCustodyIsClosedByItsRelease = do
   current <- effectOf s "A"
   rejects s NothingRestrained [s.court] (continuing current (disposalOf s RA_Confiscate "C" alice 1.0)) []
   released <- byCourt s (reversalOf s RR_Release "undo-A" current) []
-  length released.events === 0
+  (length released.events, released.receipt.restrained) === (0, Some 0.0)
   commandsInForce s `yields` []
 
 -- | A SEIZE can override the custody of another case. When it is released, the

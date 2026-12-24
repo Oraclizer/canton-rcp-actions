@@ -7,10 +7,11 @@ module RcpActions.Conformance.Instructions where
 import DA.Assert ((===))
 import DA.Foldable (forA_)
 import DA.List (sort)
-import DA.Time (addRelTime, hours)
+import DA.Time (addRelTime, hours, microseconds, minutes)
 import Daml.Script
 
 import Splice.Api.Token.HoldingV2
+import Splice.Api.Token.MetadataV1
 import Splice.Api.Token.Regulatory.V1
 
 import RcpActions.Conformance.Harness
@@ -28,7 +29,6 @@ test_registryCompletesAPendingInstruction = do
   let alice = accountOf s.alice
       command = seizeOf s "A" alice 60.0
   held <- mint s alice 100.0
-  now <- getTime
   instructionCid <- leaveToRegistry s [s.court] command
   contentsOf s alice `yields` [(100.0, [])]
   commandsInForce s `yields` []
@@ -39,7 +39,6 @@ test_registryCompletesAPendingInstruction = do
   instruction.admin === s.registry.admin
   instruction.command === RC_Action command
   instruction.actors === [s.court]
-  instruction.requestedAt === now
 
   applied <- complete s instructionCid (RC_Action command) held
   applied.receipt.commandId === "A"
@@ -48,6 +47,35 @@ test_registryCompletesAPendingInstruction = do
   contentsOf s (custodyAccountOf s alice "A") `yields` [(60.0, ["A"])]
   instructionsOf s `yields` 0
 
+-- | The registry rejects no command for coming with neither input holdings nor
+-- a choice context. The command becomes a pending instruction, which the actor
+-- that submitted it sees. The actor needs no disclosure to submit it, because it
+-- sees the factory and the effects that its command names (section 5).
+test_everyCommandCanBeLeftToTheRegistry : Script ()
+test_everyCommandCanBeLeftToTheRegistry = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+  byCourt s (freezeOf s "A" alice (Some 20.0)) =<< mint s alice 20.0
+  byCourt s (seizeOf s "B" alice 10.0) =<< mint s alice 10.0
+  byCourt s (restrictOf s "C" alice barSending) []
+  inForce <- effectsInForce s
+  [freeze, custody, restriction] <- mapA (effectOf s) ["A", "B", "C"]
+  let actions = movesOf s "D" alice 1.0 ++
+        [ freezeOf s "D" alice (Some 1.0), restrictOf s "D" alice barBoth
+        , instrumentWide (freezeOf s "D" alice None), instrumentWide (restrictOf s "D" alice barBoth)
+        , continuing freeze (seizeOf s "D" alice 1.0), overriding [freeze] (seizeOf s "D" alice 1.0) ]
+      reversals =
+        [ reversalOf s RR_Unfreeze "D" freeze, reversalOf s RR_Release "D" custody
+        , reversalOf s RR_Unrestrict "D" restriction ]
+  access <- pendingAccess s.registry
+  forA_ (map toCommand actions ++ map toCommand reversals) $ \command -> do
+    result <- submit s.court (exerciseFactory access [s.court] command [])
+    RegulatoryActionResult_Pending instructionCid <- pure result.output
+    Some instruction <- queryInterfaceContractId s.court instructionCid
+    (instruction.command, instruction.actors) === (command, [s.court])
+  -- Nothing was applied.
+  effectsInForce s `yields` inForce
+
 -- | The registry completes an instruction under its own rules and no others, so
 -- that the authority which the actors lend to it goes no further than the
 -- command that they signed.
@@ -55,18 +83,69 @@ test_instructionIsCompletedUnderTheRulesOfItsRegistry : Script ()
 test_instructionIsCompletedUnderTheRulesOfItsRegistry = do
   s <- setUp allActions
   otherAdmin <- allocateParty "other-registry"
-  other <- setUpRegistry otherAdmin Policy with
-    instruments = [s.instrumentId.id]
-    supportedActions = allActions
-    accepted = [(s.court, allActions, ["court.example"])]
-    authorityParties = [("court.example", s.court)]
-    superior = []
+  other <- setUpRegistry otherAdmin s.policy
   let command = freezeOf s "A" (accountOf s.alice) None
   instructionCid <- leaveToRegistry s [s.court] command
+  now <- getTime
   (disclosures, commands) <-
-    completionUnderRulesOf other s.registry instructionCid (RC_Action command) []
+    completionUnderRulesOf other s.registry instructionCid now (RC_Action command) []
   mustFail ForeignRules (actAs s.registry.admin <> disclosures) commands
   complete s instructionCid (RC_Action command) []
+  pure ()
+
+-- | The policy of the registry can change while a command awaits it. The
+-- registry completes the instruction under the policy that is in force then, so
+-- it does not apply a command that it would no longer accept.
+test_instructionIsCompletedUnderThePolicyThenInForce : Script ()
+test_instructionIsCompletedUnderThePolicyThenInForce = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+  byRegulator s (freezeOf s "A" alice None) =<< mint s alice 10.0
+  freeze <- effectOf s "A"
+  marked <- holdingsMarked s alice "A"
+  let command = overriding [freeze] (seizeOf s "B" alice 10.0)
+      changes =
+        [ (UnacceptedActor, s.policy with
+            accepted = filter (\(party, _, _) -> party /= s.court) s.policy.accepted)
+        , (UnsupportedAction, s.policy with supportedActions = filter (/= RA_Seize) allActions)
+        , (UnentitledOverride, s.policy with mayOverride = []) ]
+  instructionCid <- leaveToRegistry s [s.court] command
+  forA_ changes $ \(violation, policy) -> do
+    changed <- withPolicy s policy
+    rejectsCompletion changed violation instructionCid (RC_Action command) marked
+  complete s instructionCid (RC_Action command) marked
+  pure ()
+
+-- | The registry states the time at which it completes an instruction, and the
+-- receipt and the effect give that time. The time of the command itself can be
+-- older than the tolerance by then. The rules for the time of a command apply
+-- to that of the completion, which is not before the command (section 4).
+test_completionStatesItsOwnTime : Script ()
+test_completionStatesItsOwnTime = do
+  base <- setUp allActions
+  s <- withPolicy base (base.policy with tolerance = minutes 10)
+  let command = freezeOf s "A" (accountOf s.alice) None
+  instructionCid <- leaveToRegistry s [s.court] command
+  passTime (hours 1)
+  now <- getTime
+  let oldest = now `addRelTime` negate (minutes 10)
+      outside =
+        [ (FutureTime, now `addRelTime` microseconds 1)
+        , (OutdatedTime, oldest `addRelTime` microseconds (-1))
+        , (OutdatedTime, command.requestedAt) ]
+  forA_ outside $ \(violation, completedAt) ->
+    rejectsCompletionAt s violation instructionCid completedAt (RC_Action command) []
+  applied <- completeAt s instructionCid oldest (RC_Action command) []
+  (_, effect) <- effectOf s "A"
+  (applied.receipt.appliedAt, effect.since) === (oldest, oldest)
+
+  -- A command that is still recent sets a later bound than the tolerance does.
+  let requestedAt = now `addRelTime` negate (minutes 5)
+      recent = (freezeOf s "B" (accountOf s.bob) None) with requestedAt
+  instructionCid <- leaveToRegistry s [s.court] recent
+  rejectsCompletionAt s PrematureCompletion instructionCid
+    (requestedAt `addRelTime` microseconds (-1)) (RC_Action recent) []
+  completeAt s instructionCid requestedAt (RC_Action recent) []
   pure ()
 
 -- | The registry can also reject an instruction, which archives it.
@@ -84,21 +163,26 @@ test_registryRejectsAPendingInstruction = do
   byCourt s command []
   pure ()
 
--- | Each actor can take the command back until the registry has decided on it.
--- Nobody else can, and the registry cannot complete it afterwards.
+-- | Each actor can take the command back until the registry has decided on it,
+-- alone or together with the others. Nobody else can, also not along with an
+-- actor, and the registry cannot complete the instruction afterwards.
 test_actorWithdrawsAPendingInstruction : Script ()
 test_actorWithdrawsAPendingInstruction = do
   s <- setUp allActions
   agent <- allocateParty "agent"
   served <- withAgents s [(agent, allActions)]
   let command = freezeOf s "A" (accountOf s.alice) None
-  forA_ [s.court, agent] $ \actor -> do
+      -- Whoever tries it sees the instruction.
+      acting parties = actAs parties <> readAs s.registry.admin
+  forA_ [[s.court], [agent], [s.court, agent]] $ \actors -> do
     instructionCid <- leaveToRegistry served [s.court, agent] command
-    mustFail ForeignWithdrawal (actAs s.registry.admin) (withdrawal s.registry.admin instructionCid)
-    submit actor (withdrawal actor instructionCid)
+    forA_ [[s.registry.admin], [s.stranger], [s.court, s.stranger]] $ \parties ->
+      mustFail ForeignWithdrawal (acting parties) (withdrawal parties instructionCid)
+    mustFail AbsentController (acting [s.stranger]) (withdrawal actors instructionCid)
+    mustFail NoActor (acting [s.stranger]) (withdrawal [] instructionCid)
+    submit (actAs actors) (withdrawal actors instructionCid)
     instructionsOf s `yields` 0
-    commands <- completion served.registry instructionCid (RC_Action command) []
-    mustFail MissingContract (actAs s.registry.admin) commands
+    rejectsCompletion served MissingContract instructionCid (RC_Action command) []
   -- The commandId was not used.
   byCourt served command []
   pure ()
@@ -120,6 +204,7 @@ test_invalidCommandDoesNotBecomePending : Script ()
 test_invalidCommandDoesNotBecomePending = do
   s <- setUp allActions
   access <- pendingAccess s.registry
+  now <- getTime
   let alice = accountOf s.alice
       command = seizeOf s "A" alice 10.0
       refused violation actors invalid = mustFail violation (actAs actors)
@@ -127,6 +212,21 @@ test_invalidCommandDoesNotBecomePending = do
   refused UnacceptedActor [s.court, s.stranger] command
   refused AbsentAuthority [s.regulator] command
   refused InvalidAmount [s.court] (command with amount = None)
+  refused FutureTime [s.court] (command with requestedAt = now `addRelTime` minutes 1)
+  refused OutdatedTime [s.court]
+    (command with requestedAt = now `addRelTime` negate (s.policy.tolerance + minutes 1))
+
+  -- What depends on the effects that the command names is checked, too.
+  byRegulator s (freezeOf s "B" alice None) []
+  freeze <- effectOf s "B"
+  let override = overriding [freeze] command
+  (options, commands) <- leaving s [s.court]
+    (override with requestedAt = s.startedAt `addRelTime` negate (minutes 1))
+  mustFail PrematureTime options commands
+  strict <- withPolicy s (s.policy with mayOverride = [])
+  (options, commands) <- leaving strict [s.court] override
+  mustFail UnentitledOverride options commands
+
   held <- mint s alice 10.0
   -- A command that names input holdings is meant to be applied at once.
   mustFail InputsWithoutContext (actAs s.court) (exerciseFactory access [s.court] (RC_Action command) held)
@@ -150,11 +250,9 @@ test_instructionIsCompletedAgainstTheCurrentEffect = do
   marked <- holdingsMarked s alice "A"
   -- The contract that the command names is gone, and another effect will not do.
   (otherCid, _) <- effectOf s "B"
-  commands <- completion s.registry instructionCid (RC_Action command) marked
-  mustFail MissingContract (actAs s.registry.admin) commands
-  commands <- completion s.registry instructionCid
+  rejectsCompletion s MissingContract instructionCid (RC_Action command) marked
+  rejectsCompletion s StaleEffects instructionCid
     (RC_Action (command with continues = Some otherCid)) marked
-  mustFail StaleEffects (actAs s.registry.admin) commands
 
   applied <- complete s instructionCid (RC_Action (command with continues = Some currentCid)) marked
   applied.receipt.parentCommandId === Some "A"
@@ -222,41 +320,81 @@ test_completionIsSubjectToTheRulesForCommands = do
   late <- leaveToRegistry s [s.court] command
   twice <- leaveToRegistry s [s.court] (freezeOf s "B" alice None)
   byCourt s (freezeOf s "B" (accountOf s.bob) None) []
-  commands <- completion s.registry twice (RC_Action (freezeOf s "B" alice None)) []
-  mustFail ReusedId (actAs s.registry.admin) commands
+  rejectsCompletion s ReusedId twice (RC_Action (freezeOf s "B" alice None)) []
 
   passTime (hours 1)
-  commands <- completion s.registry late (RC_Action command) []
-  mustFail DeadlinePassed (actAs s.registry.admin) commands
+  rejectsCompletion s DeadlinePassed late (RC_Action command) []
 
 
 -- Shared steps
 ---------------
 
--- | Have actors submit a command without what it needs, and return the
--- instruction that it becomes. The effects that it names are disclosed to them.
+-- | A command that actors submit without what it needs. The effects that it
+-- names are disclosed to them.
+leaving
+  : IsCommand c => Scenario -> [Party] -> c -> Script (SubmitOptions, Commands RegulatoryActionResult)
+leaving s actors command = do
+  access <- pendingAccess s.registry
+  supplied <- commandAccess s.registry (toCommand command) []
+  pure
+    ( actAs actors <> discloseMany supplied.disclosures
+    , exerciseFactory access actors (toCommand command) [] )
+
+-- | Have actors submit such a command, and return the instruction that it
+-- becomes.
 leaveToRegistry : IsCommand c => Scenario -> [Party] -> c -> Script (ContractId RegulatoryInstruction)
 leaveToRegistry s actors command = do
   before <- holdingsOfRegistry s
-  access <- pendingAccess s.registry
-  supplied <- commandAccess s.registry (toCommand command) []
-  result <- submit (actAs actors <> discloseMany supplied.disclosures)
-    (exerciseFactory access actors (toCommand command) [])
+  (options, commands) <- leaving s actors command
+  result <- submit options commands
   holdingsOfRegistry s `yields` before
   case result.output of
     RegulatoryActionResult_Pending instructionCid -> pure instructionCid
     _ -> fail "the command is not pending"
 
--- | Have the registry complete an instruction with the given input holdings.
--- `current` is its command with the current contracts of the effects it names.
--- The actors of the command are then those of the instruction and the registry.
+-- | The command of actors to take back a command that awaits the registry.
+withdrawal : [Party] -> ContractId RegulatoryInstruction -> Commands RegulatoryInstruction_WithdrawResult
+withdrawal actors instructionCid = exerciseCmd instructionCid RegulatoryInstruction_Withdraw with
+  actors
+  extraArgs = ExtraArgs with context = emptyChoiceContext; meta = emptyMetadata
+
+-- | Have the registry complete an instruction now, with the given input
+-- holdings. `current` is its command with the current contracts of the effects
+-- it names. The actors of the command are then those of the instruction and the
+-- registry.
 complete
   : Scenario -> ContractId RegulatoryInstruction -> RegulatoryCommand -> [ContractId Holding]
   -> Script Applied
 complete s instructionCid current inputHoldingCids = do
+  now <- getTime
+  completeAt s instructionCid now current inputHoldingCids
+
+-- | The same with another time stated for the completion.
+completeAt
+  : Scenario -> ContractId RegulatoryInstruction -> Time -> RegulatoryCommand -> [ContractId Holding]
+  -> Script Applied
+completeAt s instructionCid completedAt current inputHoldingCids = do
   Some instruction <- queryInterfaceContractId s.registry.admin instructionCid
-  commands <- completion s.registry instructionCid current inputHoldingCids
-  applyWith s (s.registry.admin :: instruction.actors) (actAs s.registry.admin) current inputHoldingCids commands
+  commands <- completion s.registry instructionCid completedAt current inputHoldingCids
+  applyWith s (s.registry.admin :: instruction.actors) completedAt (actAs s.registry.admin)
+    current inputHoldingCids commands
+
+-- | Check that the registry cannot complete an instruction now, for the
+-- violation given.
+rejectsCompletion
+  : Scenario -> Violation -> ContractId RegulatoryInstruction -> RegulatoryCommand
+  -> [ContractId Holding] -> Script ()
+rejectsCompletion s violation instructionCid current inputHoldingCids = do
+  now <- getTime
+  rejectsCompletionAt s violation instructionCid now current inputHoldingCids
+
+-- | The same with another time stated for the completion.
+rejectsCompletionAt
+  : Scenario -> Violation -> ContractId RegulatoryInstruction -> Time -> RegulatoryCommand
+  -> [ContractId Holding] -> Script ()
+rejectsCompletionAt s violation instructionCid completedAt current inputHoldingCids = do
+  commands <- completion s.registry instructionCid completedAt current inputHoldingCids
+  mustFail violation (actAs s.registry.admin) commands
 
 -- | The number of instructions that await the registry.
 instructionsOf : Scenario -> Script Int

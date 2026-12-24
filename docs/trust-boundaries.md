@@ -35,21 +35,25 @@ enforces, and what stays outside it.
   accept for that action and instrument is rejected. An authority party that
   a command names has to be one of its actors and the party that the registry
   lists for that authority.
+- **Accepted overrides.** A command that takes holdings which an effect of
+  another authority restrains is rejected unless the registry's policy lets the
+  one authority override the other.
 
 ## Participants
 
 Canton accepts a transaction only if every participant node that is informed
-about it has vetted the packages it uses. A party that sees a contract, as a
-signatory or as an observer, is informed when the contract is used.
+about it has vetted the packages it uses. A party is informed when a contract
+that it signs is used, and when one that it observes is created or archived.
 
 - A holder is an observer of its holdings, and so is the provider of its
   account. If the participant of either withdraws its vetting of the registry's
   packages, a command that moves those holdings (SEIZE, CONFISCATE, LIQUIDATE,
   RECOVER) is not accepted. The holdings cannot leave the account either,
   because every transfer needs the same packages.
-- A FREEZE or a RESTRICT that names no holdings and withholds notice informs
-  neither of them, so it is applied whatever their participants do. With
-  notice, both are informed and the same condition applies.
+- A FREEZE or a RESTRICT that names no holdings, withholds notice, and ends no
+  effect that they observe informs neither of them, so it is applied whatever
+  their participants do. With notice, both are informed and the same condition
+  applies.
 - Every observer of an effect is informed when the effect ends or is
   recreated, as it is when another command overrides it. An observer whose
   participant has withdrawn its vetting therefore blocks the reversal, so
@@ -74,7 +78,8 @@ runs on one participant and does not test these cases.
   any service that hands an actor the contracts a command needs are not
   implemented here.
 - **Other networks.** Carrying an action to or from another network, and
-  proving there that a command was applied, is outside this code.
+  proving there that a command was applied, is outside this code. [Enforcement
+  across networks](other-networks.md) says how the terms correspond.
 
 ## Limits of this implementation
 

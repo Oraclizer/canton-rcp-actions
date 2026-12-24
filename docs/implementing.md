@@ -11,7 +11,7 @@ way to do it.
 | `RegulatoryActionFactory` | One that the registry signs | Applies an action and reverses an effect. Its view lists the actions that you support and says how you keep identifiers unique |
 | `RegulatoryReceiptLog` | One that the registry signs | Shows the receipt of each applied command to its observers |
 | `RegulatoryEffect` | One for each freeze, restriction, or custody in force | States what is restrained, in which case, and under whose order |
-| `RegulatoryInstruction` | One for each command that awaits the registry | Lets actors leave a command to you when they cannot supply the contracts it needs |
+| `RegulatoryInstruction` | One for each command that awaits the registry | Lets actors leave a command to you when they cannot supply the contracts it needs, and take it back until you have decided on it |
 
 In the reference registry these are `EnforcementRules` (the factory and the
 receipt log), `RegistryEffect`, and `PendingInstruction`.
@@ -22,7 +22,19 @@ receipt log), `RegistryEffect`, and `PendingInstruction`.
   reversal. FREEZE and RESTRICT need no custody accounts and no destinations.
 - **Actors.** Which parties may bring a command, for which actions, and with
   the orders of which authorities. A command that ends an effect should come
-  from actors that you accept for the action of that effect too.
+  from actors that you accept for the action of that effect too. Make the
+  actors observers of the factory, so that they can bring a command without
+  asking you for anything first.
+- **Overrides.** Which authorities may take holdings that an effect of another
+  authority restrains. This does not decide which order prevails: the other
+  effect stays in force with the quantity that its order set, and the receipt
+  names it.
+- **Time.** How old the time that a command states can be when it reaches you.
+  Check that time and the deadline by assertions on the ledger time. A choice
+  that reads the ledger time ties an externally signed command to the time of
+  its preparation. A command that names an effect states no time before the
+  `since` of that effect, which for a completed instruction is the time of its
+  completion.
 - **Identifiers.** Whether the ledger rejects a command identifier or a case
   identifier that is used twice (`IdUniqueness_Enforced`) or your own checks
   off the ledger do (`IdUniqueness_Policy`).
@@ -35,8 +47,14 @@ receipt log), `RegistryEffect`, and `PendingInstruction`.
   ends the freeze. If it does not, a credit that lands after you have prepared
   that command is not among its inputs. The reference registry takes the second
   way.
-- **Notice.** How a command tells you that its order forbids notice to the
-  holder.
+- **Notice.** From which actors you accept that an order forbids notice to the
+  holder. How a command says so is fixed: the metadata key
+  `cip-<nr>/reg-withhold-notice` with the value `true`. Until the proposal has a
+  number, this code writes `cip-tbd/` in place of `cip-<nr>/`.
+- **Holdings under a contract of yours.** An allocation or a pending transfer
+  holds its holding under a lock and names it. A command that moves such a
+  holding ends that contract, or takes the holding out of it, in the same
+  transaction. Give your templates the means to do so, or reject the command.
 - **Custody accounts.** One for each SEIZE, or accounts that you designate in
   advance for an owner and a custodian.
 
@@ -44,12 +62,20 @@ receipt log), `RegistryEffect`, and `PendingInstruction`.
 
 - **The interface package.** While the proposal is a draft, a release of this
   repository can change it. Once the proposal is final, a new typed field is a
-  new package, `splice-api-token-regulatory-v2`.
+  new package, `splice-api-token-regulatory-v2`. Applications find your
+  implementation by the id of the package, so take the DAR of a release and do
+  not build your own from the text: a comment that is left out changes the id.
 - **The legal effect of each name.** A registry does not record an operation as
   a RELEASE unless the holdings return to the holder, or as a SEIZE if the
   holder's title ends.
 - **One transaction for a command.** The holding changes, the effect, the
   receipt, and the events of a command happen together or not at all.
+- **A command that comes without contracts.** An actor that you accept can
+  leave out the input holdings and the choice context. You do not reject its
+  command for that: you apply it, or you keep it as a pending instruction.
+- **Complete records.** What executes an order with the effect of an action that
+  your factory lists goes through a command, and not through another choice of
+  your templates. Otherwise the absence of a receipt says nothing.
 - **The case.** Every command belongs to a case, and a command that the
   transition table does not list for the state of its case is rejected.
 
@@ -63,7 +89,9 @@ The interfaces say nothing about services, and a registry needs some:
 - upkeep that marks holdings that a freeze restrains without a mark, and
   recreates an effect whose view trails;
 - the token metadata API of CIP-0112, which reports an instrument as paused
-  while it is frozen as a whole.
+  while an effect on the whole instrument is in force, and which lists
+  `splice-api-token-regulatory-v1` among the `supportedApis` of each instrument
+  that a factory covers, so that a wallet can tell.
 
 The reference registry has none of them. Its tests call the choices that such
 services would call.
@@ -84,13 +112,14 @@ digest. They are the files that Splice 0.8.3 publishes under `daml/dars`:
 
 The interface package and the registry target Daml-LF 2.1, as the token
 standard packages do, and build with the Daml SDK 3.5.2. Build the interface
-package in place, as the [README](../README.md#getting-started) describes, and
+package in place, as the [README](../README.md#getting-started) describes, which
+gives it the id in [`daml/package-ids.lock`](../daml/package-ids.lock), and
 depend on its DAR under `.daml/dist`.
 
 ## Check your registry
 
 Run the conformance suite against it, as [Requirements and
 tests](conformance.md#testing-another-registry) describes. The rows of that
-page with the basis **Draft** are what the proposal requires of every registry.
-The rows with the basis **Registry** are choices of the reference registry, and
-yours can differ.
+page with the basis **Draft** are what the proposal requires, recommends, or
+allows, in the words of each row. The rows with the basis **Registry** are
+choices of the reference registry, and yours can differ.

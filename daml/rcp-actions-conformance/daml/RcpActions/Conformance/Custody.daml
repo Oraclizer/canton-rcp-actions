@@ -67,7 +67,7 @@ test_releaseReturnsToTheAccountThatTheEffectRecords = do
   contentsOf s savings `yields` [(10.0, [])]
 
 -- | A RELEASE returns the custody holdings to the account that the effect
--- records and takes the mark off them.
+-- records, takes the mark off them, and states how much it returned.
 test_releaseReturnsTheHoldingsToTheHolder : Script ()
 test_releaseReturnsTheHoldingsToTheHolder = do
   s <- setUp allActions
@@ -82,7 +82,7 @@ test_releaseReturnsTheHoldingsToTheHolder = do
   rejects s IncompleteInputs [s.court] release []
   applied <- byCourt s release inCustody
   (applied.receipt.source, applied.receipt.destination) === (Some custodyAccount, Some alice)
-  (applied.receipt.amount, applied.receipt.restrained) === (None, None)
+  (applied.receipt.amount, applied.receipt.restrained) === (None, Some 60.0)
   contentsOf s alice `yields` [(60.0, []), (40.0, [])]
   contentsOf s custodyAccount `yields` []
   commandsInForce s `yields` []

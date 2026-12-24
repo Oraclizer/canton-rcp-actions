@@ -56,16 +56,17 @@ credits a custody account.
 
 The ledger cannot see whether an account holds more than a command names. The
 registry therefore has to be among the actors of a command that creates or
-enlarges the outstanding part of a freeze, and of a command that ends a freeze
-without an amount. An authority leaves such a command to the registry as a
-pending instruction.
+enlarges the outstanding part of a freeze, that continues a freeze with an
+outstanding part, or that ends a freeze without an amount. An authority leaves
+such a command to the registry as a pending instruction.
 
 ## What runs off the ledger
 
 This package has no services. A registry in use looks up the contracts that a
 transfer or a command needs and discloses them, marks holdings that a freeze
-restrains, recreates effects whose view trails, and reports a frozen instrument
-as paused through the token metadata API.
+restrains, recreates effects whose view trails, and reports an instrument as
+paused through the token metadata API while an effect on the whole of it is in
+force.
 
 ## Choices where the draft leaves room
 
@@ -73,16 +74,31 @@ Another conforming registry may decide these points differently. The rows of
 [Requirements and tests](conformance.md) with the basis **Registry** are the
 tests of these choices.
 
-- **Notice.** A command says that its order forbids notice with the metadata
-  key `registry.example/withhold-notice` and the value `true`. The receipt then
-  does not reach the holder or the provider of its account, also where they saw
-  an effect that the command overrides.
-- **Keys of the registry.** The metadata keys and the choice context keys of
-  the registry start with `registry.example/`. A registry in use puts its own
-  DNS name there, as the token standard recommends.
-- **Actors and authorities.** An actor is accepted for a list of actions, with
-  their reversals, and for the authorities whose orders it may bring. An agent
-  that brings the order of an authority leaves `authority.party` out.
+- **Notice.** The registry accepts from every actor the statement that its order
+  forbids notice, and the receipt records it with the actors and the authority.
+  A registry in use can accept it from some actors only. The receipt then does
+  not reach the holder or the provider of its account, also where they saw an
+  effect that the command overrides.
+- **Keys of the registry.** The choice context keys of the registry start with
+  `registry.example/`. A registry in use puts its own DNS name there, as the
+  token standard recommends.
+- **Policy.** `EnforcementRules` states the policy, where the actors can read
+  it. An actor is accepted for a list of actions, with their reversals, and for
+  the authorities whose orders it may bring. An agent that brings the order of
+  an authority leaves `authority.party` out. To change the policy, the registry
+  creates a new contract and archives the old one, because the ledger does not
+  tell which of two such contracts is in force.
+- **Overrides.** An authority can override its own effects of another case,
+  those of an authority that it supersedes, and those for which
+  `overrideGrants` names the two authorities. This does not decide which order
+  prevails: the overridden effect stays in force with the amount that its order
+  set, and the receipt names it.
+- **Time.** A command is accepted from its `requestedAt` on, until
+  `timeTolerance` has passed and before its `executeBefore`. No choice of the
+  registry reads the ledger time, so an externally signed command can be
+  prepared well before it is submitted. An actor whose clock runs ahead of the
+  ledger states a time a little earlier, since a time in the future is
+  rejected.
 - **Input holdings.** A command that moves an amount takes its input holdings
   in the order given and returns the rest to the account. A command that
   continues a freeze can name unmarked holdings that turn out to be due to an
@@ -98,8 +114,6 @@ tests of these choices.
   the account that are free. If it leaves one out, nothing leaves the account
   until the registry has marked that holding, and the receipt states less than
   the freeze restrains.
-- **Destinations.** A custody account is not accepted as the destination of a
-  CONFISCATE, a LIQUIDATE, or a RECOVER.
 - **Custody.** The id of a custody account is always
   `cip-<nr>/custody/<commandId>`, never one that was designated in advance. A
   custody that overrides have emptied accepts only its RELEASE, which closes
@@ -108,7 +122,8 @@ tests of these choices.
   with `EnforcementRules_RefreshEffect`.
 - **Locks for other purposes.** The registry issues none without a deadline,
   because it has no choice that would end one. A lock whose deadline has passed
-  does not count as another lock.
+  does not count as another lock. No contract of this registry holds a holding
+  under a lock, so no command has to end one.
 - **Transfers.** The owner of the sending account is always among the actors of
   a transfer, and the provider of an account cannot start one alone. A transfer
   reads no ledger time: it stays valid until its `executeBefore`, unless a
@@ -116,20 +131,17 @@ tests of these choices.
   of the instrument is replaced. A guard is replaced when an effect begins or
   ends and, while a freeze has an outstanding part, with every credit to the
   account.
-- **Mints.** A mint counts as a delivery, so a restriction on receiving and a
-  freeze of the instrument bar it.
 - **Events without command keys.** Marking holdings after a freeze and
   crediting an account under a freeze are not commands, so their events carry
   none of the command keys.
-- **Receipts of reversals.** The receipt of a RELEASE states no quantity, and
-  the receipt of an UNRESTRICT states the restriction that ended.
-- **Pending instructions.** The submitting actors sign the pending instruction,
-  so that their authority is still present when the registry completes it. Each
-  of them can withdraw it alone. An instruction has no deadline of its own
-  beside the `executeBefore` of its command.
-- **Ledger time.** A command reads the ledger time for its receipt and its
-  effect, so an externally signed submission has to reach the ledger within the
-  time window of its preparation.
+- **Receipts of reversals.** The receipt of an UNRESTRICT states the
+  restriction that ended.
+- **Pending instructions.** A command whose choice context is empty is left to
+  the registry, and one that brings any contract in the context is meant to be
+  applied at once. The submitting actors sign the pending instruction, so that
+  their authority is still present when the registry completes it. An
+  instruction has no deadline of its own beside the `executeBefore` of its
+  command.
 - **Conflicts.** Two commands on the same account cannot be combined in one
   transaction.
 - **Merging.** The registry can merge holdings of an account that carry the

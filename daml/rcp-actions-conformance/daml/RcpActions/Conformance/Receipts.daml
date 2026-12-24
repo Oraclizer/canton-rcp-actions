@@ -12,7 +12,7 @@ import DA.Assert ((===))
 import DA.Foldable (forA_)
 import DA.List (sort)
 import DA.TextMap qualified as TextMap
-import DA.Time (hours)
+import DA.Time (addRelTime, hours)
 import Daml.Script
 
 import Splice.Api.Token.HoldingV2
@@ -27,19 +27,21 @@ import RcpActions.Conformance.Violation
 
 
 -- | The receipt of an action states the command and what it did, and the
--- effect states the same facts for as long as it is in force.
+-- effect states the same facts for as long as it is in force. Both give the
+-- time that the command states, which is before the ledger time here.
 test_receiptAndEffectStateTheCommand : Script ()
 test_receiptAndEffectStateTheCommand = do
   s <- setUp allActions
   let alice = accountOf s.alice
       reference = Metadata with values = TextMap.fromList [("cip-tbd/xd-origin", "elsewhere")]
+      requestedAt = s.startedAt `addRelTime` hours 1
       command = (freezeOf s "A" alice (Some 60.0)) with
         caseId = "a case"
         provenance = Some "sha256:00ff"
+        requestedAt
         meta = reference
   held <- mint s alice 50.0
   passTime (hours 3)
-  now <- getTime
   applied <- byCourtWithRegistry s command held
   applied.receipt === RegulatoryReceipt with
     admin = s.registry.admin
@@ -58,7 +60,7 @@ test_receiptAndEffectStateTheCommand = do
     authority = courtOrder s
     actors = [s.court, s.registry.admin]
     provenance = Some "sha256:00ff"
-    appliedAt = now
+    appliedAt = requestedAt
     meta = reference
   (_, effect) <- effectOf s "A"
   effect === RegulatoryEffectView with
@@ -73,7 +75,7 @@ test_receiptAndEffectStateTheCommand = do
     restriction = None
     caseId = "a case"
     authority = courtOrder s
-    since = now
+    since = requestedAt
     meta = reference
 
   -- The effect keeps the time at which it took force when it is recreated.
@@ -164,6 +166,29 @@ test_noticeToTheHolderCanBeWithheld = do
   event.observers === [s.alice]
   seen <- queryInterface @Holding s.alice
   length seen === 1
+
+-- | A command that gives the key for withheld notice another value than "true"
+-- is rejected, so that a slip in the value does not tell the holder what the
+-- order keeps from it. The same goes for a reversal, and for a command that is
+-- left to the registry.
+test_otherValueOfTheNoticeKeyIsRejected : Script ()
+test_otherValueOfTheNoticeKeyIsRejected = do
+  s <- setUp allActions
+  access <- pendingAccess s.registry
+  let restrict = restrictOf s "A" (accountOf s.alice) barSending
+      others = [Metadata with values = TextMap.fromList [(withholdNoticeKey, value)]
+        | value <- ["TRUE", "false", ""]]
+  forA_ others $ \meta -> do
+    rejects s MalformedNotice [s.court] (restrict with meta) []
+    mustFail MalformedNotice (actAs s.court) $
+      exerciseFactory access [s.court] (RC_Action (restrict with meta)) []
+  byCourt s (restrict with meta = noticeWithheld) []
+
+  restriction <- effectOf s "A"
+  let undo = reversalOf s RR_Unrestrict "undo-A" restriction
+  forA_ others $ \meta -> rejects s MalformedNotice [s.court] (undo with meta) []
+  byCourt s (undo with meta = noticeWithheld) []
+  pure ()
 
 -- | What an order forbids is notice to the holder and to the provider of the
 -- holder's account. A custodian and the parties of a destination have a part of

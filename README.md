@@ -44,7 +44,7 @@ effect: whether it can be reversed, and who owns the holdings afterwards.
 | FREEZE | A temporary hold. Holdings stay where they are, and their owner cannot move them. UNFREEZE lifts it. |
 | SEIZE | Custody pending a decision. Holdings move to a custody account that the holder still owns. RELEASE returns them. |
 | CONFISCATE | Forfeiture. Holdings move for good to the account that the order names, and the holder's title ends. |
-| LIQUIDATE | A forced sale or delivery to satisfy a debt or default. It cannot be undone. |
+| LIQUIDATE | A forced conversion, typically a sale, to satisfy a debt or default. It cannot be undone. |
 | RESTRICT | A bar on sending, receiving, or both. UNRESTRICT lifts it. |
 | RECOVER | Holdings that another holder has go back to their rightful owner. It cannot be undone. |
 
@@ -88,8 +88,8 @@ boundaries](docs/trust-boundaries.md) has the details.
   RECOVER are accepted only while the participants of the holder and of the
   provider of its account keep the registry's packages vetted. If one of them
   withdraws the vetting, the holdings cannot leave the account either. A FREEZE
-  or a RESTRICT that names no holdings and gives no notice does not depend on
-  it.
+  or a RESTRICT does not depend on it if it names no holdings, gives no notice,
+  and ends no effect that they observe.
 - **The registry is trusted.** Nothing on the ledger stops a registry from
   applying an action that no order requires. The receipt names the order and
   the actors, so that others can check them.
@@ -182,6 +182,7 @@ exerciseCmd factoryCid RegulatoryActionFactory_Apply with
       reference = "Order 118"
     provenance = None
     observers = [auditor]
+    requestedAt = now
     executeBefore = None
     meta = emptyMetadata
   inputHoldingCids = aliceHoldingCids
@@ -246,19 +247,23 @@ each module on a Canton sandbox. That takes about three minutes.
 - [The reference registry](docs/reference-registry.md): its contracts and its
   choices.
 - [Trust boundaries](docs/trust-boundaries.md): who has to be trusted for what.
+- [Enforcement across networks](docs/other-networks.md): how the terms
+  correspond where an asset is also on another network.
 
 ## Conformance
 
-The suite has 146 tests. CI builds the packages and runs all of them on every
+The suite has 154 tests. CI builds the packages and runs all of them on every
 change, and it runs ten of them, one from each module, on a Canton sandbox too.
-The sandbox has one participant node: the suite does not test several
-participants, contention, or a participant that withdraws its vetting.
+[Another workflow](https://github.com/Oraclizer/canton-rcp-actions/actions/workflows/canton.yml),
+which is started by hand, runs the whole suite there. The sandbox has one
+participant node: the suite does not test several participants, contention, or a
+participant that withdraws its vetting.
 
 - One test tries the six actions in each of the five states of a case, and the
   three reversals in the four states that have an effect to name. Of these 42
-  pairs, the 16 transitions of the
+  pairs, the 18 transitions of the
   [table](docs/conformance.md#section-6-cases-and-transitions) are applied and
-  the other 26 are rejected.
+  the other 24 are rejected.
 - After every command that succeeds, in any test, the suite compares the
   receipt and the effect with the command field by field, and checks who
   receives them, the events, and the lock on every holding. A test of a
@@ -282,7 +287,7 @@ suite.
 Both Isabelle/HOL developments below are the work of the maintainer of this
 repository.
 
-- **Transitions.** Twelve of the sixteen transitions correspond to a model
+- **Transitions.** Twelve of the eighteen transitions correspond to a model
   [mechanized in
   Isabelle/HOL](https://github.com/Oraclizer/formal-verification/blob/main/Cross_Domain_State_Preservation/Regulatory_Instance.thy)
   ([arXiv:2604.03844](https://arxiv.org/abs/2604.03844)). Nine are the same.

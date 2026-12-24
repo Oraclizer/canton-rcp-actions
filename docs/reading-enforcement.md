@@ -7,6 +7,7 @@ without knowing the templates of the registry.
 | --- | --- | --- |
 | A wallet that knows only CIP-0056 | Can this holding be spent? | The `lock` of the holding. Every seized holding is locked, and so is a frozen holding once the registry has marked it |
 | A wallet that knows Token Standard V2 | Does the holder still own a seized holding? | The `account` of the holding. Its `owner` is the holder, and its `provider` is the custodian |
+| A wallet or a venue | Does this instrument have regulatory actions? | The token metadata API, where the `supportedApis` of the instrument list `splice-api-token-regulatory-v1` |
 | A venue or a lender | Is this lock a freeze or a custody, under whose order, and for how much? | The effect contract, if it is disclosed to you |
 | An auditor or an authority | What was applied, when, and by whom? | The receipt. It reaches the actors, the authority's party, and the parties that the command names in `observers` |
 | An indexer of the registry or of an account party | Which holding changes belong to which command? | The event log, under the keys `cip-tbd/reg-command-id`, `cip-tbd/reg-action`, and `cip-tbd/reg-case-id` |
@@ -39,7 +40,8 @@ assertMsg "the registry of the instrument did not sign this effect"
 `effect.caseId` the case. For a freeze with an amount and for a custody,
 `effect.restrained` is the quantity that the effect restrains. It can trail
 later transfers until the registry recreates the effect, which keeps its
-`commandId` and gets a new contract id.
+`commandId` and gets a new contract id. The contract that was disclosed to you
+is then gone, and the registry supplies the current one by the `commandId`.
 
 ## Receipts
 
@@ -47,7 +49,11 @@ A receipt reaches its observers as the argument of the choice
 `RegulatoryReceiptLog_Record`. It states the command and what it did: the
 action or the reversal, the case, the authority, the actors, the accounts
 debited and credited, the effects of other cases that it overrode, and the
-time.
+time. For a RELEASE, and for a command that continues a freeze or a custody,
+`restrained` is the quantity that it moved. `appliedAt` is the time that was
+stated for the command, and not the ledger time of its transaction. It is
+earlier by no more than the tolerance that the registry documents. If you need
+the ledger time, take it from the transaction.
 
 - Consider only receipts that the `admin` of the instrument recorded.
 - A party that only receives a receipt relies on the registry for the list of
@@ -58,9 +64,10 @@ time.
 
 ## What withheld notice covers
 
-When an order forbids notice, the registry leaves the owner and the provider of
-the subject account out of the receipt and of the effect. A custodian and the
-parties of a destination still receive the receipt.
+A command says that its order forbids notice with the metadata key
+`cip-tbd/reg-withhold-notice`. The registry then leaves the owner and the
+provider of the subject account out of the receipt and of the effect. A
+custodian and the parties of a destination still receive the receipt.
 
 The token standard reports every change of a holding to the parties of its
 account. A command that marks or moves holdings therefore still shows the

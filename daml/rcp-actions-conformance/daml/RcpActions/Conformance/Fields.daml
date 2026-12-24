@@ -11,7 +11,7 @@ import DA.Assert ((===))
 import DA.Foldable (forA_)
 import DA.Optional (isSome)
 import DA.Text qualified as T
-import DA.Time (addRelTime, hours, minutes)
+import DA.Time (addRelTime, hours, microseconds, minutes)
 import Daml.Script
 
 import Splice.Api.Token.HoldingV2
@@ -44,15 +44,16 @@ test_commandIdHasAtMost200CharactersAndNoComma = do
   byCourt s seize marked
   pure ()
 
--- | A `caseId` has at most 200 characters.
-test_caseIdHasAtMost200Characters : Script ()
-test_caseIdHasAtMost200Characters = do
+-- | A `caseId` has from 1 to 200 characters.
+test_caseIdHasFrom1To200Characters : Script ()
+test_caseIdHasFrom1To200Characters = do
   s <- setUp allActions
-  let command = freezeOf s "A" (accountOf s.alice) None
+  let alice = accountOf s.alice
       longest = T.implode (replicate 200 "x")
-  rejects s MalformedCaseId [s.court] (command with caseId = longest <> "x") []
-  byCourt s (command with caseId = longest) []
-  pure ()
+  forA_ ["", longest <> "x"] $ \caseId ->
+    rejects s MalformedCaseId [s.court] ((freezeOf s "A" alice None) with caseId) []
+  forA_ [("A", "x"), ("B", longest)] $ \(commandId, caseId) ->
+    byCourt s ((freezeOf s commandId alice None) with caseId) []
 
 -- | The registry applies commands on its own instruments only, and a factory
 -- on those that it covers.
@@ -94,8 +95,7 @@ test_amountSuitsTheCommand = do
       refused command inputs = rejects s InvalidAmount [s.court] command inputs
   held <- mint s alice 50.0
   forA_ [Some 0.0, Some (-1.0)] $ \amount -> refused (freezeOf s "A" alice amount) held
-  forA_ [ seizeOf s "A" alice 1.0, disposalOf s RA_Confiscate "A" alice 1.0
-        , disposalOf s RA_Liquidate "A" alice 1.0, disposalOf s RA_Recover "A" alice 1.0 ] $ \command ->
+  forA_ (movesOf s "A" alice 1.0) $ \command ->
     forA_ [None, Some 0.0, Some (-1.0)] $ \amount -> refused (command with amount) held
   refused ((restrictOf s "A" alice barSending) with amount = Some 1.0) []
   refused (instrumentWide (freezeOf s "A" alice (Some 1.0))) []
@@ -104,9 +104,9 @@ test_amountSuitsTheCommand = do
   byCourt s (freezeOf s "A" alice (Some 20.0)) held
   freeze <- effectOf s "A"
   marked <- holdingsMarked s alice "A"
-  let seize = continuing freeze (seizeOf s "B" alice 20.0)
-  refused (seize with amount = Some 20.0) marked
-  byCourt s seize marked
+  forA_ (movesOf s "B" alice 20.0) $ \command ->
+    refused ((continuing freeze command) with amount = Some 20.0) marked
+  byCourt s (continuing freeze (seizeOf s "B" alice 20.0)) marked
   custody <- effectOf s "B"
   inCustody <- holdingsMarked s (custodyAccountOf s alice "B") "B"
   let confiscate = continuing custody (disposalOf s RA_Confiscate "C" alice 20.0)
@@ -201,6 +201,69 @@ test_provenanceIsAPrefixedHexDigest = do
     rejects s MalformedProvenance [s.court] (command with provenance = Some malformed) []
   applied <- byCourt s (command with provenance = Some ("sha256:" <> digest)) []
   applied.receipt.provenance === Some ("sha256:" <> digest)
+
+-- | The registry rejects a command, be it an action or a reversal, that states
+-- a time in the future or one older than its tolerance. It takes a time that is
+-- exactly as old as the tolerance, and the receipt and the effect give that
+-- time and not the ledger time.
+test_commandStatesATimeWithinTheTolerance : Script ()
+test_commandStatesATimeWithinTheTolerance = do
+  base <- setUp allActions
+  s <- withPolicy base (base.policy with tolerance = minutes 10)
+  let alice = accountOf s.alice
+  byCourt s (restrictOf s "A" alice barSending) []
+  restriction <- effectOf s "A"
+  passTime (hours 1)
+  now <- getTime
+  let oldest = now `addRelTime` negate (minutes 10)
+      outside =
+        [ (FutureTime, now `addRelTime` microseconds 1)
+        , (OutdatedTime, oldest `addRelTime` microseconds (-1)) ]
+      restrict = restrictOf s "B" alice barReceiving
+      undo = reversalOf s RR_Unrestrict "undo-A" restriction
+  forA_ outside $ \(violation, requestedAt) -> do
+    rejects s violation [s.court] (restrict with requestedAt) []
+    rejects s violation [s.court] (undo with requestedAt) []
+
+  applied <- byCourt s (restrict with requestedAt = oldest) []
+  (_, effect) <- effectOf s "B"
+  (applied.receipt.appliedAt, effect.since) === (oldest, oldest)
+  ended <- byCourt s (undo with requestedAt = oldest) []
+  ended.receipt.appliedAt === oldest
+
+-- | A command states no time before the one at which an effect that it names
+-- took force, whether it overrides the effect, continues it, or reverses it.
+-- It can state the same time.
+test_commandIsNotBeforeTheEffectsThatItNames : Script ()
+test_commandIsNotBeforeTheEffectsThatItNames = do
+  s <- setUp allActions
+  let alice = accountOf s.alice
+      since = s.startedAt `addRelTime` hours 1
+      before = since `addRelTime` microseconds (-1)
+  held <- mint s alice 30.0
+  passTime (hours 2)
+  byCourt s ((freezeOf s "A" alice None) with requestedAt = since) held
+
+  freeze <- effectOf s "A"
+  marked <- holdingsMarked s alice "A"
+  let override = orderedBy (regulatorOrder s) (overriding [freeze] (seizeOf s "B" alice 10.0))
+  rejects s PrematureTime [s.regulator] (override with requestedAt = before) marked
+  apply s [s.regulator] (override with requestedAt = since) marked
+
+  -- The override has recreated the FREEZE, which keeps the time at which it took
+  -- force.
+  freeze <- effectOf s "A"
+  rest <- holdingsMarked s alice "A"
+  let seize = continuing freeze (seizeOf s "C" alice 20.0)
+  rejects s PrematureTime [s.court, s.registry.admin] (seize with requestedAt = before) rest
+  byCourtWithRegistry s (seize with requestedAt = since) rest
+
+  custody <- effectOf s "C"
+  inCustody <- holdingsMarked s (custodyAccountOf s alice "C") "C"
+  let release = reversalOf s RR_Release "undo-C" custody
+  rejects s PrematureTime [s.court] (release with requestedAt = before) inCustody
+  byCourt s (release with requestedAt = since) inCustody
+  pure ()
 
 -- | The registry rejects a command at its deadline and after it.
 test_commandIsRejectedAtItsDeadline : Script ()

@@ -40,12 +40,23 @@ import RcpActions.Conformance.Violation
 cipPrefix : Text
 cipPrefix = "cip-tbd/"
 
-effectsKey, commandIdKey, actionKey, caseIdKey, reasonKey : Text
+effectsKey, commandIdKey, actionKey, caseIdKey, withholdNoticeKey, lockContext, reasonKey : Text
 effectsKey = cipPrefix <> "reg-effects"
 commandIdKey = cipPrefix <> "reg-command-id"
 actionKey = cipPrefix <> "reg-action"
 caseIdKey = cipPrefix <> "reg-case-id"
+withholdNoticeKey = cipPrefix <> "reg-withhold-notice"
+lockContext = cipPrefix <> "restrained"
 reasonKey = "splice.lfdecentralizedtrust.org/reason"
+
+-- | The metadata by which a command says that its order forbids notice to the
+-- holder (section 8).
+noticeWithheld : Metadata
+noticeWithheld = Metadata with values = TextMap.fromList [(withholdNoticeKey, "true")]
+
+-- | Whether the metadata of a command says so.
+withholdsNotice : Metadata -> Bool
+withholdsNotice meta = TextMap.lookup withholdNoticeKey meta.values == Some "true"
 
 
 -- Commands
@@ -63,7 +74,7 @@ data Applied = Applied with
 apply : IsCommand c => Scenario -> [Party] -> c -> [ContractId Holding] -> Script Applied
 apply s actors command inputHoldingCids = do
   access <- commandAccess s.registry (toCommand command) inputHoldingCids
-  applyWith s actors (actAs actors <> discloseMany access.disclosures)
+  applyWith s actors (timeOf (toCommand command)) (actAs actors <> discloseMany access.disclosures)
     (toCommand command) inputHoldingCids
     (exerciseFactory access actors (toCommand command) inputHoldingCids)
 
@@ -106,14 +117,14 @@ exerciseFactory access actors command inputHoldingCids = case command of
     actors; command = reversal; inputHoldingCids; extraArgs = access.extraArgs
 
 -- | Submit something that applies a command for the actors given, and check
--- what has to hold after every command.
+-- what has to hold after every command. `statedAt` is the time stated for it:
+-- that of the command, or that of the completion of an instruction (section 4).
 applyWith
-  : Scenario -> [Party] -> SubmitOptions -> RegulatoryCommand -> [ContractId Holding]
+  : Scenario -> [Party] -> Time -> SubmitOptions -> RegulatoryCommand -> [ContractId Holding]
   -> Commands RegulatoryActionResult -> Script Applied
-applyWith s actors options command inputHoldingCids commands = do
+applyWith s actors statedAt options command inputHoldingCids commands = do
   (ended, overridden) <- effectsNamedBy s command
   before <- holdingsOfRegistry s
-  now <- getTime
   (result, tree) <- submitResultAndTree options commands
   after <- holdingsOfRegistry s
   (receipt, effectCid) <- case result.output of
@@ -144,9 +155,9 @@ applyWith s actors options command inputHoldingCids commands = do
 
   let moved = [(event.account, leg) | event <- events, leg <- event.transferLegSides, leg.side == SenderSide]
   checkMarks s
-  checkReceipt s command actors now ended overridden moved receipt
+  checkReceipt s command actors statedAt ended overridden moved receipt
   checkNotice command actors overridden receipt record.observers
-  checkEffects s now ended overridden moved receipt record.observers effectCid
+  checkEffects s statedAt ended overridden moved receipt record.observers effectCid
   pure Applied with receipt; receiptObservers = record.observers; effectCid; events
 
 -- | An effect as it was before a command.
@@ -187,7 +198,7 @@ observersOf s effectCid = do
 checkReceipt
   : Scenario -> RegulatoryCommand -> [Party] -> Time -> Optional Named -> [Named]
   -> [(Account, TransferLegSide)] -> RegulatoryReceipt -> Script ()
-checkReceipt s command actors now ended overridden moved receipt = do
+checkReceipt s command actors statedAt ended overridden moved receipt = do
   marked <- case accountInScope receipt.scope of
     Some account -> quantityMarked s account receipt.commandId
     None -> pure 0.0
@@ -222,7 +233,7 @@ checkReceipt s command actors now ended overridden moved receipt = do
       authority = action.authority
       actors = sort actors
       provenance = action.provenance
-      appliedAt = now
+      appliedAt = statedAt
       meta = action.meta
     (RC_Reversal reversal, Some effect) -> pure RegulatoryReceipt with
       admin = s.registry.admin
@@ -233,7 +244,7 @@ checkReceipt s command actors now ended overridden moved receipt = do
       instrumentId = effect.instrumentId
       scope = effect.scope
       amount = None
-      restrained = None
+      restrained = if reversal.reversal == RR_Release then Some quantity else None
       source = optional subject Some effect.custody
       -- Where a RELEASE goes depends on the custody that it passes through.
       destination = if reversal.reversal == RR_Release then receipt.destination else None
@@ -242,7 +253,7 @@ checkReceipt s command actors now ended overridden moved receipt = do
       authority = reversal.authority
       actors = sort actors
       provenance = reversal.provenance
-      appliedAt = now
+      appliedAt = statedAt
       meta = reversal.meta
     (RC_Reversal _, None) -> fail "the reversal names no effect"
   (receipt with overridden = sort receipt.overridden; actors = sort receipt.actors) === expected
@@ -303,7 +314,7 @@ isCustodyAccount account = (cipPrefix <> "custody/") `T.isPrefixOf` account.id
 checkEffects
   : Scenario -> Time -> Optional Named -> [Named] -> [(Account, TransferLegSide)]
   -> RegulatoryReceipt -> [Party] -> Optional (ContractId RegulatoryEffect) -> Script ()
-checkEffects s now ended overridden moved receipt observers effectCid = do
+checkEffects s statedAt ended overridden moved receipt observers effectCid = do
   -- An effect that the command created states the command, and the parties that
   -- received the receipt see it.
   let creates = receipt.kind `elem` map RCK_Action [RA_Freeze, RA_Restrict, RA_Seize]
@@ -325,7 +336,7 @@ checkEffects s now ended overridden moved receipt observers effectCid = do
       restriction = receipt.restriction
       caseId = receipt.caseId
       authority = receipt.authority
-      since = now
+      since = statedAt
       meta = receipt.meta
     checkStatement s effect
     seenBy <- observersOf s cid
@@ -633,8 +644,8 @@ checkMarks s = do
     unless (null marks) $ do
       Some lock <- pure holding.lock
       (lock.expiresAt, lock.expiresAfter) === (None, None)
-      expect "the context of the lock does not start with the prefix of the CIP"
-        (optional False (T.isPrefixOf cipPrefix) lock.context)
+      expect "the context of the lock is not the one that the CIP gives"
+        (lock.context == Some lockContext)
       expect "the lock is not held by the registry and, in custody, the custodian" $
         all (`elem` lock.holders)
           (s.registry.admin :: concatMap (optionalToList . (.provider)) (mapOptional (.custody) inCustody))

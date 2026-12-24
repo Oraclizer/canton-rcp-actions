@@ -3,9 +3,8 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # Downloads the token standard packages that the Daml packages of this
-# repository are built against, from a fixed commit of canton-network/splice,
-# and checks each file against its SHA-256 digest. They are the files of the
-# Splice release 0.8.3.
+# repository are built against, from the commit of the Splice release 0.8.3 in
+# canton-network/splice, and checks each file against its SHA-256 digest.
 #
 # The files are written to daml/.dars, which is not part of the repository.
 #
@@ -13,7 +12,7 @@
 
 set -eu
 
-commit=f89718a9fab9151a378d712c34140f96773e7d8b
+commit=8460154135f39019b8bb370c9c1321ff13c9bb10
 base_url="https://raw.githubusercontent.com/canton-network/splice/${commit}/daml/dars"
 
 repo_root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)

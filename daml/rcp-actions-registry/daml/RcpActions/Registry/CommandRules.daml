@@ -1,12 +1,14 @@
 -- Copyright (c) 2026 Oraclizer Labs, Inc.
 -- SPDX-License-Identifier: Apache-2.0
 
--- | The rules that depend only on a command and on the effect it names: the
--- fields of section 4 and the transitions of section 6.
+-- | The rules that depend only on a command, on the effect it names, and on
+-- time: the fields of section 4 and the transitions of section 6.
 module RcpActions.Registry.CommandRules where
 
-import DA.Optional (isNone, isSome, optionalToList)
+import DA.Optional (isNone, isSome)
 import DA.Text qualified as T
+import DA.TextMap qualified as TextMap
+import DA.Time (RelTime, addRelTime, isLedgerTimeGE, isLedgerTimeLE, isLedgerTimeLT)
 
 import Splice.Api.Token.HoldingV2
 import Splice.Api.Token.MetadataV1
@@ -34,6 +36,7 @@ data Step = Step with
     authority : Authority
     provenance : Optional Text
     observers : [Party]
+    requestedAt : Time
     executeBefore : Optional Time
     meta : Metadata
 
@@ -51,13 +54,8 @@ reversalStep ReversalCommand{..} effect = Step with
   caseId = effect.caseId
   ..
 
--- | The effects that a command names, in the order `continues`, `overrides`.
-namedEffects : RegulatoryCommand -> [ContractId RegulatoryEffect]
-namedEffects command = case command of
-  RC_Action action -> optionalToList action.continues ++ action.overrides
-  RC_Reversal reversal -> [reversal.effectCid]
-
--- | A command with the effects it names replaced, in the same order.
+-- | A command with the effects that it names replaced: first the one that it
+-- ends, if any, and then those that it overrides.
 withEffects : [ContractId RegulatoryEffect] -> RegulatoryCommand -> RegulatoryCommand
 withEffects effectCids command = case (command, effectCids) of
   (RC_Action action, first :: rest) | isSome action.continues ->
@@ -84,7 +82,8 @@ accepts inForce kind = case inForce of
     RCK_Action _ -> True
     RCK_Reversal _ -> False
   Some RA_Freeze -> kind `elem`
-    [RCK_Reversal RR_Unfreeze, RCK_Action RA_Seize, RCK_Action RA_Confiscate]
+    [ RCK_Reversal RR_Unfreeze, RCK_Action RA_Seize
+    , RCK_Action RA_Confiscate, RCK_Action RA_Liquidate, RCK_Action RA_Recover ]
   Some RA_Restrict -> kind `elem`
     [RCK_Reversal RR_Unrestrict, RCK_Action RA_Freeze, RCK_Action RA_Confiscate]
   Some RA_Seize -> kind `elem`
@@ -92,10 +91,35 @@ accepts inForce kind = case inForce of
     , RCK_Action RA_Confiscate, RCK_Action RA_Liquidate, RCK_Action RA_Recover ]
   Some _ -> False
 
+-- | The rules on time for every command (section 4). `statedAt` is the time
+-- that the receipt will give: the `requestedAt` of the command, or the time
+-- that the registry states for its completion. It can be as old as `tolerance`
+-- and no older. `named` are the effects that the command names.
+--
+-- The ledger compares its time with each bound. No rule reads the ledger time,
+-- which would leave little time between preparing and submitting a command.
+timeRules : RelTime -> Time -> [RegulatoryEffectView] -> Step -> Update [Rule]
+timeRules tolerance statedAt named step = do
+  hasCome <- isLedgerTimeGE statedAt
+  isRecent <- isLedgerTimeLE (statedAt `addRelTime` tolerance)
+  isInTime <- optional (pure True) isLedgerTimeLT step.executeBefore
+  pure
+    [ ( "the time stated for the command is in the future"
+      , hasCome )
+    , ( "the time stated for the command is older than the registry accepts"
+      , isRecent )
+    , ( "the time stated for the command is before an effect that it names took force"
+      , all (\effect -> effect.since <= statedAt) named )
+    , ( "the time stated for the completion is before that of the command"
+      , step.requestedAt <= statedAt )
+    , ( "the deadline of the command has passed"
+      , isInTime )
+    ]
+
 -- | The rules for every command. `ended` is the effect that the command names
 -- in `continues` or `effectCid`.
-stepRules : Time -> [Party] -> Optional RegulatoryEffectView -> Step -> [Rule]
-stepRules now actors ended step =
+stepRules : [Party] -> Optional RegulatoryEffectView -> Step -> [Rule]
+stepRules actors ended step =
   [ ( "the commandId is empty, has more than 200 characters, or contains a comma"
     , step.commandId /= "" && T.length step.commandId <= 200 && not ("," `T.isInfixOf` step.commandId) )
   , ( "the case does not accept the command in its current state"
@@ -104,15 +128,15 @@ stepRules now actors ended step =
     , optional True (`elem` actors) step.authority.party )
   , ( "the provenance is not an algorithm prefix and a hex digest"
     , optional True isCommitment step.provenance )
-  , ( "the deadline of the command has passed"
-    , optional True (now <) step.executeBefore )
+  , ( "the metadata key that forbids notice has another value than true"
+    , optional True (== "true") (TextMap.lookup withholdNoticeKey step.meta.values) )
   ]
 
 -- | The rules for the fields of an action command.
 actionRules : Optional RegulatoryEffectView -> ActionCommand -> [Rule]
 actionRules ended command =
-    [ ( "the caseId has more than 200 characters"
-      , T.length command.caseId <= 200 )
+    [ ( "the caseId is empty or has more than 200 characters"
+      , command.caseId /= "" && T.length command.caseId <= 200 )
     , ( "the caseId is not that of the effect that the command continues"
       , optional True (\effect -> effect.caseId == command.caseId) ended )
     , ( "the subject is not that of the effect that the command continues"

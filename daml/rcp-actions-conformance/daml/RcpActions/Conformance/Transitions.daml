@@ -39,6 +39,8 @@ transitionTable =
   , (Frozen, RCK_Reversal RR_Unfreeze, Closed)
   , (Frozen, RCK_Action RA_Seize, Custody)
   , (Frozen, RCK_Action RA_Confiscate, Closed)
+  , (Frozen, RCK_Action RA_Liquidate, Closed)
+  , (Frozen, RCK_Action RA_Recover, Closed)
   , (Restricted, RCK_Reversal RR_Unrestrict, Closed)
   , (Restricted, RCK_Action RA_Freeze, Frozen)
   , (Restricted, RCK_Action RA_Confiscate, Closed)
@@ -61,17 +63,19 @@ test_everyCommandInEveryStateFollowsTheTable = do
         [ (state, kind) | state <- [None_, Frozen, Restricted, Custody, Closed], kind <- allKinds
         -- A reversal always names an effect, so it cannot start a case.
         , state /= None_ || kind `elem` map RCK_Action allActions ]
-  length attempts === 42
+      statesAfter (state, kind) =
+        [to | (from, listed, to) <- transitionTable, from == state, listed == kind]
+  -- The table lists 18 of the 42 attempts.
+  (length attempts, length (filter (not . null . statesAfter) attempts)) === (42, 18)
   forA_ (mapWithIndex (,) attempts) $ \(index, (state, kind)) -> do
     let name = "t" <> show index
         account = (accountOf s.alice) with id = name
     openAccount s.registry s.instrumentId account
     held <- mint s account 100.0
     named <- caseIn s state name account held
-    let expected = [to | (from, listed, to) <- transitionTable, from == state, listed == kind]
-        step = commandOf s kind ("step-" <> name) account named
+    let step = commandOf s kind ("step-" <> name) account named
     inputs <- inputsFor s kind account named
-    case expected of
+    case statesAfter (state, kind) of
       [to] -> do
         applied <- byCourt s step inputs
         applied.receipt.parentCommandId === fmap (\(_, effect) -> effect.commandId) named
@@ -174,13 +178,7 @@ test_continuingCommandNamesTheInstrumentOfTheEffect = do
       alice = accountOf one.alice
   openInstrument one.registry share
   openAccount one.registry share alice
-  registry <- underPolicy one.registry Policy with
-    instruments = [one.instrumentId.id, share.id]
-    supportedActions = allActions
-    accepted = [(one.court, allActions, ["court.example"])]
-    authorityParties = [("court.example", one.court)]
-    superior = []
-  let s = one with registry
+  s <- withPolicy one (one.policy with instruments = [one.instrumentId.id, share.id])
   byCourt s (restrictOf s "A" alice barSending) []
   restriction <- effectOf s "A"
   let freeze = continuing restriction (freezeOf s "B" alice None)
@@ -191,33 +189,45 @@ test_continuingCommandNamesTheInstrumentOfTheEffect = do
   pure ()
 
 -- | A command that continues a FREEZE or a custody names all holdings that the
--- effect restrains, and no others.
+-- effect restrains, and no others. It ends the effect, moves everything that
+-- the effect restrained, and states how much that was.
 test_continuingCommandTakesEverythingTheEffectRestrains : Script ()
 test_continuingCommandTakesEverythingTheEffectRestrains = do
   s <- setUp allActions
-  let alice = accountOf s.alice
-  one <- mint s alice 20.0
-  two <- mint s alice 30.0
-  three <- mint s alice 40.0
-  byCourt s (freezeOf s "A" alice (Some 50.0)) (one ++ two)
-  freeze <- effectOf s "A"
-  marked@[larger, smaller] <- holdingsMarked s alice "A"
-  let seize = continuing freeze (seizeOf s "B" alice 50.0)
-  rejects s IncompleteInputs [s.court] seize [larger]
-  rejects s UnrelatedInput [s.court] seize (marked ++ three)
-  applied <- byCourt s seize [smaller, larger]
-  (applied.receipt.amount, applied.receipt.restrained) === (None, Some 50.0)
-  contentsOf s alice `yields` [(40.0, [])]
+  let accountFor action = (accountOf s.alice) with id = show action
+  forA_ [RA_Seize, RA_Confiscate, RA_Liquidate, RA_Recover] $ \action -> do
+    let account = accountFor action
+        frozen = "freeze-" <> show action
+    openAccount s.registry s.instrumentId account
+    one <- mint s account 20.0
+    two <- mint s account 30.0
+    three <- mint s account 40.0
+    byCourt s (freezeOf s frozen account (Some 50.0)) (one ++ two)
+    freeze <- effectOf s frozen
+    marked@[larger, smaller] <- holdingsMarked s account frozen
+    let command = commandOf s (RCK_Action action) (show action) account (Some freeze)
+    rejects s IncompleteInputs [s.court] command [larger]
+    rejects s UnrelatedInput [s.court] command (marked ++ three)
+    applied <- byCourt s command [smaller, larger]
+    (applied.receipt.amount, applied.receipt.restrained) === (None, Some 50.0)
+    contentsOf s account `yields` [(40.0, [])]
+  -- Each command has ended its FREEZE, and the SEIZE has created a custody.
+  commandsInForce s `yields` ["RA_Seize"]
+  balanceOf s (accountOf s.treasury) `yields` 150.0
 
-  custody <- effectOf s "B"
-  let confiscate = continuing custody (disposalOf s RA_Confiscate "C" alice 50.0)
-  rejects s IncompleteInputs [s.court] confiscate []
-  held <- holdingsMarked s (custodyAccountOf s alice "B") "B"
-  applied <- byCourt s confiscate held
+  custody <- effectOf s "RA_Seize"
+  let seized = accountFor RA_Seize
+      dispose action = commandOf s (RCK_Action action) "last" seized (Some custody)
+  forA_ [RA_Confiscate, RA_Liquidate, RA_Recover] $ \action ->
+    rejects s IncompleteInputs [s.court] (dispose action) []
+  applied <- byCourt s (dispose RA_Confiscate)
+    =<< holdingsMarked s (custodyAccountOf s seized "RA_Seize") "RA_Seize"
   (applied.receipt.amount, applied.receipt.restrained) === (None, Some 50.0)
-  balanceOf s (accountOf s.treasury) `yields` 50.0
+  commandsInForce s `yields` []
+  balanceOf s (accountOf s.treasury) `yields` 200.0
 
--- | A SEIZE or a CONFISCATE cannot continue a FREEZE that restrains nothing.
+-- | Neither a SEIZE nor a disposition can continue a FREEZE that restrains
+-- nothing.
 test_freezeWithoutHoldingsContinuesIntoNoSeizure : Script ()
 test_freezeWithoutHoldingsContinuesIntoNoSeizure = do
   s <- setUp allActions
@@ -227,10 +237,9 @@ test_freezeWithoutHoldingsContinuesIntoNoSeizure = do
   byRegistry s (freezeOf s "B" alice None) []
   forA_ ["A", "B"] $ \commandId -> do
     freeze <- effectOf s commandId
-    let recorded = orderedBy (onRecord (courtOrder s))
-    rejects s NothingRestrained registry (recorded (continuing freeze (seizeOf s "C" alice 1.0))) []
-    rejects s NothingRestrained registry
-      (recorded (continuing freeze (disposalOf s RA_Confiscate "C" alice 1.0))) []
+    forA_ (movesOf s "C" alice 1.0) $ \command ->
+      rejects s NothingRestrained registry
+        (orderedBy (onRecord (courtOrder s)) (continuing freeze command)) []
 
 -- | Whether a FREEZE that can still take hold of more restrains a holding
 -- that is not marked yet, only the registry can tell. It does not leave the
