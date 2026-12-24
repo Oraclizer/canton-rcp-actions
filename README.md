@@ -48,13 +48,13 @@ effect: whether it can be reversed, and who owns the holdings afterwards.
 | RESTRICT | A bar on sending, receiving, or both. UNRESTRICT lifts it. |
 | RECOVER | Holdings that another holder has go back to their rightful owner. It cannot be undone. |
 
-The actions come from a [study](https://arxiv.org/abs/2603.29278) by the
-maintainer of this repository and a co-author. It covers the guidance on
-tokenized assets of 15 regulators and international bodies, one of them the
-industry association ISDA. The set of six is the authors' synthesis, and no
-regulator publishes such a list.
-[ERC-8319](https://eips.ethereum.org/EIPS/eip-8319), an ERC in Draft status,
-specifies them for Ethereum, and an action means the same on both networks.
+RCP began as a [study](https://arxiv.org/abs/2603.29278), by the maintainer of
+this repository and a co-author, of the guidance on tokenized assets of 15
+bodies: regulators, international organizations, and the industry association
+ISDA. [ERC-8319](https://eips.ethereum.org/EIPS/eip-8319), an ERC in Draft
+status that the maintainer wrote with two co-authors, defines the six actions
+for Ethereum. The set of six is RCP's own synthesis of that guidance, since no
+regulator publishes such a list. An action means the same on both networks.
 [Where the actions come from](docs/rcp.md) has the sources.
 
 ## What the reference registry does
@@ -121,7 +121,8 @@ What the reference registry implements of the token standard:
 ### Versions
 
 While the proposal is a draft, the three packages carry the version of the
-release, and any release can change them. Once the proposal is final, the
+[release](https://github.com/Oraclizer/canton-rcp-actions/releases), and any
+release can change them. Once the proposal is final, the
 interface package is not changed in place: a new typed field ships as
 `splice-api-token-regulatory-v2`, and a template can implement both versions.
 
@@ -252,7 +253,7 @@ each module on a Canton sandbox. That takes about three minutes.
 
 ## Conformance
 
-The suite has 154 tests. CI builds the packages and runs all of them on every
+The suite has 158 tests. CI builds the packages and runs all of them on every
 change, and it runs ten of them, one from each module, on a Canton sandbox too.
 [Another workflow](https://github.com/Oraclizer/canton-rcp-actions/actions/workflows/canton.yml),
 which is started by hand, runs the whole suite there. The sandbox has one

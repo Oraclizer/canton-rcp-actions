@@ -131,6 +131,9 @@ data RegulatoryActionFactoryView = RegulatoryActionFactoryView with
       -- ^ The registry.
     supportedActions : [RegulatoryAction]
       -- ^ The actions the registry conforms for (section 11).
+    instrumentIds : Optional [InstrumentId]
+      -- ^ The instruments the factory covers (section 11), or `None` if it
+      -- covers every instrument of the registry.
     idUniqueness : IdUniqueness
     meta : Metadata
   deriving (Eq, Show, Serializable)
@@ -156,9 +159,9 @@ interface RegulatoryActionFactory where
       actors : [Party]
       command : ActionCommand
       inputHoldingCids : [ContractId Holding]
-        -- ^ The holdings the command acts on. MAY be empty when the
-        -- command moves or restrains no holding, for a FREEZE with
-        -- `amount = None`, or when the result is a pending instruction.
+        -- ^ The holdings the command moves or marks, in the order in
+        -- which it takes them. MAY be empty when it moves none and marks
+        -- none yet, or when the result is a pending instruction.
       extraArgs : ExtraArgs
     controller actors
     do regulatoryActionFactory_applyImpl this self arg
@@ -235,10 +238,10 @@ data RegulatoryEffectView = RegulatoryEffectView with
       -- restrain; for SEIZE, what it moved into custody. Commands of
       -- other cases do not change it (section 6).
     restrained : Optional Decimal
-      -- ^ `Some` exactly when `amount` is `Some`: for a FREEZE, the
-      -- part of `amount` it restrained when this contract was created,
-      -- which can trail later operations (section 7); for SEIZE, the
-      -- total of its custody holdings.
+      -- ^ `Some` exactly when `amount` is `Some`: for a FREEZE, the part
+      -- of `amount` that marked holdings covered when this contract was
+      -- created, which can trail later operations (section 7); for SEIZE,
+      -- the total of its custody holdings.
     custody : Optional Account
       -- ^ For SEIZE, the custody account.
     restriction : Optional Restriction
@@ -246,8 +249,9 @@ data RegulatoryEffectView = RegulatoryEffectView with
     caseId : Text
     authority : Authority
     since : Time
-      -- ^ When the effect took force: the `appliedAt` of the command that
-      -- created it.
+      -- ^ The time stated for the command that created the effect (its
+      -- `appliedAt`). The effect is in force from the ledger time of that
+      -- command, which can be later (section 4).
     meta : Metadata
   deriving (Eq, Show, Serializable)
 
@@ -293,7 +297,7 @@ data RegulatoryReceipt = RegulatoryReceipt with
     amount : Optional Decimal
       -- ^ The `amount` the command stated.
     restrained : Optional Decimal
-      -- ^ For a FREEZE with an amount, what the effect restrained when
+      -- ^ For a FREEZE with an amount, what marked holdings covered when
       -- the command was applied; for a RELEASE or a command that
       -- continues a FREEZE or a custody, what it moved. `None` otherwise.
     source : Optional Account
@@ -301,6 +305,7 @@ data RegulatoryReceipt = RegulatoryReceipt with
     destination : Optional Account
       -- ^ The account credited, including a custody account.
     restriction : Optional Restriction
+      -- ^ For RESTRICT, what it bars; for UNRESTRICT, what it lifted.
     caseId : Text
     authority : Authority
     actors : [Party]

@@ -46,7 +46,7 @@ commandIdKey = cipPrefix <> "reg-command-id"
 actionKey = cipPrefix <> "reg-action"
 caseIdKey = cipPrefix <> "reg-case-id"
 withholdNoticeKey = cipPrefix <> "reg-withhold-notice"
-lockContext = cipPrefix <> "restrained"
+lockContext = "Restrained under CIP-tbd"
 reasonKey = "splice.lfdecentralizedtrust.org/reason"
 
 -- | The metadata by which a command says that its order forbids notice to the
@@ -156,7 +156,7 @@ applyWith s actors statedAt options command inputHoldingCids commands = do
   let moved = [(event.account, leg) | event <- events, leg <- event.transferLegSides, leg.side == SenderSide]
   checkMarks s
   checkReceipt s command actors statedAt ended overridden moved receipt
-  checkNotice command actors overridden receipt record.observers
+  checkNotice command actors (optionalToList ended ++ overridden) receipt record.observers
   checkEffects s statedAt ended overridden moved receipt record.observers effectCid
   pure Applied with receipt; receiptObservers = record.observers; effectCid; events
 
@@ -273,19 +273,19 @@ checkReceipt s command actors statedAt ended overridden moved receipt = do
 
 -- | Check who receives the receipt of a command (section 8): the actors, the
 -- authority's party, and the observers named, and besides them the parties of
--- the accounts involved and the observers of each effect that the command
--- overrides. If the order forbids notice, the holder and the provider of its
+-- the accounts involved and the observers of each effect that the command ends
+-- or overrides. If the order forbids notice, the holder and the provider of its
 -- account are left out, unless they have another part in the command.
 checkNotice
   : RegulatoryCommand -> [Party] -> [Named] -> RegulatoryReceipt -> [Party] -> Script ()
-checkNotice command actors overridden receipt observers = do
+checkNotice command actors endedOrOverridden receipt observers = do
   let (named, meta) = case command of
         RC_Action action -> (action.observers, action.meta)
         RC_Reversal reversal -> (reversal.observers, reversal.meta)
       required = actors ++ optionalToList receipt.authority.party ++ named
       subject = accountInScope receipt.scope
       accounts = catOptionals [subject, receipt.source, receipt.destination]
-      scopes = mapOptional (\effect -> accountInScope effect.effect.scope) overridden
+      scopes = mapOptional (\effect -> accountInScope effect.effect.scope) endedOrOverridden
       isHolders account = account.owner == (subject >>= (.owner))
       holderSide account = optionalToList account.owner ++
         if isCustodyAccount account then [] else optionalToList account.provider
@@ -293,10 +293,10 @@ checkNotice command actors overridden receipt observers = do
       others = [party | account <- accounts, party <- accountParties account
         , not (isHolders account) || party `notElem` holderSide account]
       forbidden = if withholdsNotice meta then filter (`notElem` (required ++ others)) holders else []
-      due = concatMap accountParties accounts ++ concatMap (.observers) overridden
+      due = concatMap accountParties accounts ++ concatMap (.observers) endedOrOverridden
   expect "the receipt does not reach the actors, the authority's party, and the observers named"
     (all (`elem` observers) required)
-  expect "the receipt does not reach a party of the accounts or an observer of an overridden effect"
+  expect "the receipt does not reach a party of the accounts or an observer of an effect it ends or overrides"
     (all (`elem` observers) (filter (`notElem` forbidden) due))
   expect "the receipt reaches the holder although the order forbids notice"
     (all (`notElem` observers) forbidden)

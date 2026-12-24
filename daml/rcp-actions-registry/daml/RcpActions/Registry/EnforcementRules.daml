@@ -109,6 +109,7 @@ template EnforcementRules
       view = RegulatoryActionFactoryView with
         admin
         supportedActions
+        instrumentIds = Some [InstrumentId with admin; id | id <- instruments]
         idUniqueness = IdUniqueness_Enforced
         meta = emptyMetadata
 
@@ -338,7 +339,7 @@ apply rules rulesCid submission step inForce overridden = do
       eventLogCid = toInterfaceContractId rulesCid
     submission.command
 
-  let observers = receiptObservers submission.actors step (map snd overridden) outcome
+  let observers = receiptObservers submission.actors step ended (map snd overridden) outcome
       receipt = receiptOf rules.admin submission step ended (map snd overridden) outcome
   effectCid <- Traversable.forA outcome.effect $ \new ->
     toInterfaceContractId <$> create RegistryEffect with
@@ -397,18 +398,20 @@ receiptOf admin submission step ended overridden outcome = RegulatoryReceipt wit
 -- | The parties that receive the receipt of a command and that observe its
 -- effect (section 8): the actors, the authority's party, the observers that
 -- the command names, the parties of the accounts involved, and the observers
--- of the effects that the command overrides.
+-- of the effects that the command ends or overrides. Without its receipt, an
+-- authority would see that its effect is gone, and not by which act.
 --
 -- An order that forbids notice keeps the receipt from the holder and from the
 -- provider of its account. This registry accepts that statement from any actor.
 -- Whoever has a part of its own in the command receives the receipt all the
 -- same: a custodian, which is the provider of a custody account, and the
 -- parties of an account of another holder.
-receiptObservers : [Party] -> Step -> [RegistryEffect] -> Outcome -> [Party]
-receiptObservers actors step overridden outcome = dedup $
+receiptObservers
+  : [Party] -> Step -> Optional RegistryEffect -> [RegistryEffect] -> Outcome -> [Party]
+receiptObservers actors step ended overridden outcome = dedup $
     actors ++ optionalToList step.authority.party ++ step.observers
     ++ concatMap notified (catOptionals [subject, outcome.source, outcome.destination])
-    ++ filter (`notElem` withheldFrom) (concatMap (.watchers) overridden)
+    ++ filter (`notElem` withheldFrom) (concatMap (.watchers) (optionalToList ended ++ overridden))
   where
     subject = scopeAccount step.scope
     noticeWithheld = TextMap.lookup withholdNoticeKey step.meta.values == Some "true"
@@ -417,7 +420,7 @@ receiptObservers actors step overridden outcome = dedup $
           filter (`notElem` holderSide account) (accountParties account)
       | otherwise = accountParties account
 
-    -- The holder can have been shown an effect that the command overrides.
+    -- The holder can have been shown an effect that the command ends or overrides.
     withheldFrom = if noticeWithheld then concatMap holderSide (catOptionals subjects) else []
     subjects = subject :: map (\effect -> scopeAccount effect.statement.scope) overridden
     -- The owner of an account and its provider, unless that is a custodian.

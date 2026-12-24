@@ -1,7 +1,7 @@
 name: Whole suite on Canton
 
 # CI runs one test from each module on a Canton sandbox. This workflow runs all
-# of them there. It takes about half an hour, so it is started by hand.
+# of them there. It takes about 20 minutes, so it is started by hand.
 on:
   workflow_dispatch:
 

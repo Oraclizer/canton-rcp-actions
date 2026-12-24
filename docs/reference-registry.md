@@ -99,10 +99,9 @@ tests of these choices.
   prepared well before it is submitted. An actor whose clock runs ahead of the
   ledger states a time a little earlier, since a time in the future is
   rejected.
-- **Input holdings.** A command that moves an amount takes its input holdings
-  in the order given and returns the rest to the account. A command that
-  continues a freeze can name unmarked holdings that turn out to be due to an
-  earlier freeze. They stay in the account and are marked for that one.
+- **Input holdings.** A command that continues a freeze can name unmarked
+  holdings that turn out to be due to an earlier freeze. They stay in the
+  account and are marked for that one.
 - **Credits under a freeze without an amount.** Credits change no contract that
   they share, so they conflict with nothing, and no contract that a sender
   reads says how much such a freeze has marked. A credit that reaches the
@@ -115,9 +114,8 @@ tests of these choices.
   until the registry has marked that holding, and the receipt states less than
   the freeze restrains.
 - **Custody.** The id of a custody account is always
-  `cip-<nr>/custody/<commandId>`, never one that was designated in advance. A
-  custody that overrides have emptied accepts only its RELEASE, which closes
-  it. The view of a custody that gets holdings back from another case states as
+  `cip-<nr>/custody/<commandId>`, never one that was designated in advance. The
+  view of a custody that gets holdings back from another case states as
   `restrained` what was left before, until the registry recreates the effect
   with `EnforcementRules_RefreshEffect`.
 - **Locks for other purposes.** The registry issues none without a deadline,
@@ -134,8 +132,6 @@ tests of these choices.
 - **Events without command keys.** Marking holdings after a freeze and
   crediting an account under a freeze are not commands, so their events carry
   none of the command keys.
-- **Receipts of reversals.** The receipt of an UNRESTRICT states the
-  restriction that ended.
 - **Pending instructions.** A command whose choice context is empty is left to
   the registry, and one that brings any contract in the context is meant to be
   applied at once. The submitting actors sign the pending instruction, so that

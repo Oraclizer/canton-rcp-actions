@@ -16,8 +16,8 @@ import Splice.Api.Token.HoldingV2 (Account(..))
 
 -- | Prefix of every name that the CIP defines.
 --
--- The CIP has no number yet. When it is assigned one, "cip-tbd/" becomes
--- "cip-<number>/" here and nowhere else in this package.
+-- The CIP has no number yet. When it is assigned one, "tbd" becomes that number
+-- here and in 'markLockContext', and nothing else in this package changes.
 cipPrefix : Text
 cipPrefix = "cip-tbd/"
 
@@ -45,10 +45,11 @@ caseIdKey = cipPrefix <> "reg-case-id"
 withholdNoticeKey : Text
 withholdNoticeKey = cipPrefix <> "reg-withhold-notice"
 
--- | Context of the lock on a marked holding (section 7). It tells that the
--- holding is restrained, and nothing about the case.
+-- | Context of the lock on a marked holding (section 7), which a wallet shows
+-- to its user. It tells that the holding is restrained, and nothing about the
+-- case.
 markLockContext : Text
-markLockContext = cipPrefix <> "restrained"
+markLockContext = "Restrained under CIP-tbd"
 
 -- | Prefix of the ids of custody accounts (section 7).
 custodyIdPrefix : Text

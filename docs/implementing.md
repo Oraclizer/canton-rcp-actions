@@ -8,7 +8,7 @@ way to do it.
 
 | Interface | Contract | Purpose |
 | --- | --- | --- |
-| `RegulatoryActionFactory` | One that the registry signs | Applies an action and reverses an effect. Its view lists the actions that you support and says how you keep identifiers unique |
+| `RegulatoryActionFactory` | One that the registry signs | Applies an action and reverses an effect. Its view lists the actions that you support and the instruments that it covers, and says how you keep identifiers unique |
 | `RegulatoryReceiptLog` | One that the registry signs | Shows the receipt of each applied command to its observers |
 | `RegulatoryEffect` | One for each freeze, restriction, or custody in force | States what is restrained, in which case, and under whose order |
 | `RegulatoryInstruction` | One for each command that awaits the registry | Lets actors leave a command to you when they cannot supply the contracts it needs, and take it back until you have decided on it |
@@ -19,7 +19,9 @@ receipt log), `RegistryEffect`, and `PendingInstruction`.
 ## What you decide
 
 - **Actions.** A registry can support any subset of the six, each with its
-  reversal. FREEZE and RESTRICT need no custody accounts and no destinations.
+  reversal. FREEZE and RESTRICT need no custody accounts and no destinations. If
+  your instruments support different actions, give each such group a factory
+  whose view names its instruments.
 - **Actors.** Which parties may bring a command, for which actions, and with
   the orders of which authorities. A command that ends an effect should come
   from actors that you accept for the action of that effect too. Make the
@@ -30,10 +32,11 @@ receipt log), `RegistryEffect`, and `PendingInstruction`.
   effect stays in force with the quantity that its order set, and the receipt
   names it.
 - **Time.** How old the time that a command states can be when it reaches you.
-  Check that time and the deadline by assertions on the ledger time. A choice
-  that reads the ledger time ties an externally signed command to the time of
-  its preparation. A command that names an effect states no time before the
-  `since` of that effect, which for a completed instruction is the time of its
+  Leave room for external signing: CIP-0056 aims at 24 hours. Check that time
+  and the deadline by assertions on the ledger time. A choice that reads the
+  ledger time ties an externally signed command to the time of its
+  preparation. A command that names an effect states no time before the `since`
+  of that effect, which for a completed instruction is the time of its
   completion.
 - **Identifiers.** Whether the ledger rejects a command identifier or a case
   identifier that is used twice (`IdUniqueness_Enforced`) or your own checks
@@ -48,7 +51,8 @@ receipt log), `RegistryEffect`, and `PendingInstruction`.
   that command is not among its inputs. The reference registry takes the second
   way.
 - **Notice.** From which actors you accept that an order forbids notice to the
-  holder. How a command says so is fixed: the metadata key
+  holder. Reject the command of any other actor that says so, and do not apply
+  it with notice. How a command says so is fixed: the metadata key
   `cip-<nr>/reg-withhold-notice` with the value `true`. Until the proposal has a
   number, this code writes `cip-tbd/` in place of `cip-<nr>/`.
 - **Holdings under a contract of yours.** An allocation or a pending transfer
@@ -56,7 +60,8 @@ receipt log), `RegistryEffect`, and `PendingInstruction`.
   holding ends that contract, or takes the holding out of it, in the same
   transaction. Give your templates the means to do so, or reject the command.
 - **Custody accounts.** One for each SEIZE, or accounts that you designate in
-  advance for an owner and a custodian.
+  advance for an owner and a custodian. No ordinary operation opens or credits
+  an account whose id starts with `cip-<nr>/custody/`.
 
 ## What stays fixed
 

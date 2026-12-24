@@ -307,3 +307,17 @@ test_factoryIsReadableOnDisclosure = do
     exerciseCmd access.factoryCid RegulatoryActionFactory_PublicFetch with actors = [s.stranger]
   factory <- factoryOf s
   (factory.admin, factory.supportedActions) === (s.registry.admin, allActions)
+
+-- | The view of a factory names the instruments that it covers, or none if it
+-- covers all of the registry. An actor that sees several factories of a registry
+-- finds the one for its command by it (section 11).
+test_factoryNamesTheInstrumentsThatItCovers : Script ()
+test_factoryNamesTheInstrumentsThatItCovers = do
+  s <- setUp allActions
+  factory <- factoryOf s
+  let covers instrumentId = optional True (instrumentId `elem`) factory.instrumentIds
+      other = s.instrumentId with id = "OTHER"
+      command = freezeOf s "A" (accountOf s.alice) None
+  expect "the factory does not name an instrument that it covers" (covers s.instrumentId)
+  expect "the factory names an instrument that it does not cover" (not (covers other))
+  rejects s UncoveredInstrument [s.court] (command with instrumentId = other) []
