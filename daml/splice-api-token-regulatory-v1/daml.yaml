@@ -8,7 +8,7 @@
 
 sdk-version: 3.5.2
 name: splice-api-token-regulatory-v1
-version: 0.1.0
+version: 0.2.0
 source: daml
 dependencies:
   - daml-prim

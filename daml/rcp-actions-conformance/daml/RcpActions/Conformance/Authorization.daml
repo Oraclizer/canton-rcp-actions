@@ -8,6 +8,7 @@ import DA.Action (when)
 import DA.Assert ((===))
 import DA.Foldable (forA_)
 import DA.List (sort)
+import DA.Optional (isSome)
 import Daml.Script
 
 import Splice.Api.Token.Regulatory.V1
@@ -50,16 +51,11 @@ test_commandNeedsAnActor = do
 test_acceptanceIsPerAction : Script ()
 test_acceptanceIsPerAction = do
   s <- setUp allActions
-  registry <- underPolicy s.registry Policy with
-    instruments = [s.instrumentId.id]
-    supportedActions = allActions
+  let alice = accountOf s.alice
+  limited <- withPolicy s $ s.policy with
     accepted =
       [ (s.court, [RA_Freeze], ["court.example"])
       , (s.regulator, [RA_Seize], ["court.example"]) ]
-    authorityParties = [("court.example", s.court)]
-    superior = []
-  let limited = s with registry
-      alice = accountOf s.alice
   held <- mint s alice 10.0
   rejects limited UnacceptedActor [s.court] (seizeOf s "A" alice 10.0) held
   byCourt limited (freezeOf s "B" alice (Some 10.0)) held
@@ -102,8 +98,7 @@ test_unsupportedActionIsRejected = do
   factory <- factoryOf s
   factory.supportedActions === [RA_Freeze, RA_Restrict]
   held <- mint s alice 10.0
-  forA_ [ seizeOf s "A" alice 1.0, disposalOf s RA_Confiscate "A" alice 1.0
-        , disposalOf s RA_Liquidate "A" alice 1.0, disposalOf s RA_Recover "A" alice 1.0 ] $ \command ->
+  forA_ (movesOf s "A" alice 1.0) $ \command ->
     rejects s UnsupportedAction [s.court] command held
   byCourt s (freezeOf s "A" alice (Some 10.0)) held
   freeze <- effectOf s "A"
@@ -163,7 +158,6 @@ test_effectEndsUnderItsAuthorityOrOneAboveIt : Script ()
 test_effectEndsUnderItsAuthorityOrOneAboveIt = do
   s <- setUp allActions
   let alice = accountOf s.alice
-      supreme = Authority with party = None; id = "supreme-court.example"; reference = "appeal-1"
   held <- mint s alice 10.0
   byCourt s (freezeOf s "A" alice (Some 10.0)) held
   freeze <- effectOf s "A"
@@ -171,14 +165,15 @@ test_effectEndsUnderItsAuthorityOrOneAboveIt = do
   let undo = reversalOf s RR_Unfreeze "undo-A" freeze
       seize = continuing freeze (seizeOf s "B" alice 10.0)
   -- The regulator can neither lift the FREEZE of the court nor carry its case
-  -- on. It can open a case of its own and override the FREEZE.
+  -- on. It can open a case of its own and override the FREEZE if the policy
+  -- allows it.
   rejects s UnentitledAuthority [s.regulator] (orderedBy (regulatorOrder s) undo) marked
   rejects s UnentitledAuthority [s.regulator] (orderedBy (regulatorOrder s) seize) marked
-  applied <- apply s [s.registry.admin] (orderedBy supreme undo) marked
-  applied.receipt.authority === supreme
+  applied <- apply s [s.registry.admin] (orderedBy supremeCourtOrder undo) marked
+  applied.receipt.authority === supremeCourtOrder
 
   -- The recognition does not run the other way.
-  apply s [s.registry.admin] (orderedBy supreme (freezeOf s "C" alice None)) []
+  apply s [s.registry.admin] (orderedBy supremeCourtOrder (freezeOf s "C" alice None)) []
   freeze <- effectOf s "C"
   rejects s UnentitledAuthority [s.court] (reversalOf s RR_Unfreeze "undo-C" freeze) []
 
@@ -291,6 +286,17 @@ test_commandNeedsEveryContractThatTheRegistrySupplies = do
 
 -- Reading
 ----------
+
+-- | The actors that the registry accepts see its factory without any
+-- disclosure, and nobody else does (section 5).
+test_acceptedActorsSeeTheFactory : Script ()
+test_acceptedActorsSeeTheFactory = do
+  s <- setUp allActions
+  access <- pendingAccess s.registry
+  seen <- forA (partiesOf s) $ \party -> do
+    factory <- queryInterfaceContractId party access.factoryCid
+    pure (party, isSome factory)
+  [party | (party, sees) <- seen, sees] === [s.court, s.regulator]
 
 -- | Any party can read the factory that is disclosed to it.
 test_factoryIsReadableOnDisclosure : Script ()

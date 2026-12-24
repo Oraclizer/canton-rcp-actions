@@ -3,13 +3,13 @@
 
 -- | The registry that the suite tests.
 --
--- This is the only module of the suite that knows the templates, the metadata
--- keys, and the messages of the reference registry. It covers what the CIP
+-- This is the only module of the suite that knows the templates, the choice
+-- contexts, and the messages of the reference registry. It covers what the CIP
 -- leaves to each registry: how the registry is set up, how it opens accounts
 -- and issues holdings, which contracts it supplies with a transfer or a
--- command, how a command tells it that the order forbids notice, which choices
--- it has for its own upkeep, and how it words a rejection. To test another
--- registry, replace this module and keep its functions.
+-- command, which choices it has for its own upkeep, and how it words a
+-- rejection. To test another registry, replace this module and keep its
+-- functions.
 module RcpActions.Conformance.RegistryUnderTest where
 
 import DA.Action (void)
@@ -17,7 +17,7 @@ import DA.Foldable (forA_)
 import DA.List (dedup, sortOn)
 import DA.Optional (catOptionals, optionalToList)
 import DA.Text (sha256)
-import DA.TextMap qualified as TextMap
+import DA.Time (RelTime)
 import Daml.Script
 
 import Splice.Api.Token.HoldingV2
@@ -41,6 +41,9 @@ data Registry = Registry with
 data Policy = Policy with
     instruments : [Text]
     supportedActions : [RegulatoryAction]
+    tolerance : RelTime
+      -- ^ How old the time can be that is stated for a command, or for the
+      -- completion of an instruction.
     accepted : [(Party, [RegulatoryAction], [Text])]
       -- ^ The actors besides the registry, with the actions for which it
       -- accepts them and the authorities whose orders they may bring.
@@ -48,6 +51,8 @@ data Policy = Policy with
       -- ^ The authorities that act on the ledger, each with its own party.
     superior : [(Text, Text)]
       -- ^ Pairs of authorities of which the first may end what the second ordered.
+    mayOverride : [(Text, Text)]
+      -- ^ Further pairs of which the first may override what the second ordered.
 
 -- | A factory with what the registry supplies for one choice on it.
 data Access factory = Access with
@@ -82,9 +87,11 @@ createEnforcementRules admin policy = submit admin $ createCmd EnforcementRules 
   admin
   instruments = policy.instruments
   supportedActions = policy.supportedActions
+  timeTolerance = policy.tolerance
   grants = [ActorGrant with party; actions; authorities | (party, actions, authorities) <- policy.accepted]
   authorityParties = [AuthorityParty with authority; party | (authority, party) <- policy.authorityParties]
   supersessions = [Supersession with superior; subordinate | (superior, subordinate) <- policy.superior]
+  overrideGrants = [OverrideGrant with overriding; overridden | (overriding, overridden) <- policy.mayOverride]
 
 -- | Set up an instrument.
 openInstrument : Registry -> InstrumentId -> Script ()
@@ -284,16 +291,18 @@ pendingAccess registry = do
     extraArgs = ExtraArgs with context = emptyChoiceContext; meta = emptyMetadata
     disclosures
 
--- | The registry's command to complete a pending instruction. `current` is
--- the instruction's command with the current contracts of the effects it names.
+-- | The registry's command to complete a pending instruction, with the time
+-- that it states for the completion. `current` is the instruction's command
+-- with the current contracts of the effects it names.
 completion
-  : Registry -> ContractId RegulatoryInstruction -> RegulatoryCommand -> [ContractId Holding]
+  : Registry -> ContractId RegulatoryInstruction -> Time -> RegulatoryCommand -> [ContractId Holding]
   -> Script (Commands RegulatoryActionResult)
-completion registry instructionCid current inputHoldingCids = do
+completion registry instructionCid completedAt current inputHoldingCids = do
   access <- commandAccess registry current inputHoldingCids
   let pendingCid = fromInterfaceContractId @PendingInstruction instructionCid
   pure $ exerciseCmd pendingCid PendingInstruction_Complete with
     rulesCid = registry.enforcementRulesCid
+    completedAt
     effectCids = case current of
       RC_Action action -> optionalToList action.continues ++ action.overrides
       RC_Reversal reversal -> [reversal.effectCid]
@@ -303,12 +312,12 @@ completion registry instructionCid current inputHoldingCids = do
 -- | The registry's command to complete a pending instruction under the rules
 -- of another registry, and the disclosure of these rules.
 completionUnderRulesOf
-  : Registry -> Registry -> ContractId RegulatoryInstruction -> RegulatoryCommand
+  : Registry -> Registry -> ContractId RegulatoryInstruction -> Time -> RegulatoryCommand
   -> [ContractId Holding] -> Script (SubmitOptions, Commands RegulatoryActionResult)
-completionUnderRulesOf other registry instructionCid current inputHoldingCids = do
+completionUnderRulesOf other registry instructionCid completedAt current inputHoldingCids = do
   disclosures <- disclosuresOf other [other.enforcementRulesCid]
   commands <- completion (registry with enforcementRulesCid = other.enforcementRulesCid)
-    instructionCid current inputHoldingCids
+    instructionCid completedAt current inputHoldingCids
   pure (discloseMany disclosures, commands)
 
 -- | The registry's command to reject a pending instruction.
@@ -317,15 +326,9 @@ rejection instructionCid = void $
   exerciseCmd (fromInterfaceContractId @PendingInstruction instructionCid) PendingInstruction_Reject with
     reason = "the order was withdrawn"
 
--- | A party's command to withdraw a pending instruction.
-withdrawal : Party -> ContractId RegulatoryInstruction -> Commands ()
-withdrawal actor instructionCid = void $
-  exerciseCmd (fromInterfaceContractId @PendingInstruction instructionCid) PendingInstruction_Withdraw with
-    actor
 
-
--- Receipts and notice
-----------------------
+-- Receipts
+-----------
 
 -- | The contracts on which the registry records receipts and holding changes.
 receiptLogOf : Registry -> ContractId RegulatoryReceiptLog
@@ -333,15 +336,6 @@ receiptLogOf registry = toInterfaceContractId registry.enforcementRulesCid
 
 eventLogOf : Registry -> ContractId EventLog
 eventLogOf registry = toInterfaceContractId registry.enforcementRulesCid
-
--- | The metadata by which a command tells the registry that its order forbids
--- notice to the holder, which the CIP leaves to each registry (section 8).
-noticeWithheld : Metadata
-noticeWithheld = Metadata with values = TextMap.fromList [(withholdNoticeKey, "true")]
-
--- | Whether the metadata of a command says so.
-withholdsNotice : Metadata -> Bool
-withholdsNotice meta = TextMap.lookup withholdNoticeKey meta.values == Some "true"
 
 
 -- Upkeep
@@ -424,8 +418,13 @@ complaints violation = complaint violation :: case violation of
 complaint : Violation -> Text
 complaint violation = case violation of
   MalformedCommandId -> "the commandId is empty, has more than 200 characters, or contains a comma"
-  MalformedCaseId -> "the caseId has more than 200 characters"
+  MalformedCaseId -> "the caseId is empty or has more than 200 characters"
   MalformedProvenance -> "the provenance is not an algorithm prefix and a hex digest"
+  MalformedNotice -> "the metadata key that forbids notice has another value than true"
+  FutureTime -> "the time stated for the command is in the future"
+  OutdatedTime -> "the time stated for the command is older than the registry accepts"
+  PrematureTime -> "the time stated for the command is before an effect that it names took force"
+  PrematureCompletion -> "the time stated for the completion is before that of the command"
   DeadlinePassed -> "the deadline of the command has passed"
   ForeignInstrument -> "the registry does not administer the instrument"
   InvalidSubject -> "the account in scope has no owner, or the action does not apply to an instrument"
@@ -444,6 +443,7 @@ complaint violation = case violation of
   AbsentAuthority -> "the authority's party is not among the actors"
   ForeignAuthorityParty -> "the party named as the authority's is not the authority's own"
   UnentitledAuthority -> "the effect was ordered by an authority that the one named does not supersede"
+  UnentitledOverride -> "an overridden effect was ordered by an authority that the one named may not override"
   ReusedId -> "the id was used before"
   ForeignRecord -> "the record of unused ids is not one of this registry for this kind of id"
   ForeignEffect -> "the effect is not one of this registry"
@@ -452,7 +452,7 @@ complaint violation = case violation of
   MissingRecord -> "no record of unused ids was supplied for"
   StaleEffects -> "the effects supplied are not those that the command names"
   ForeignRules -> "the rules are not those of the registry that the instruction names"
-  ForeignWithdrawal -> "the party is not an actor of the instruction"
+  ForeignWithdrawal -> "a party that withdraws the instruction is not one of its actors"
   UnlistedTransition -> "the case does not accept the command in its current state"
   ForeignCaseId -> "the caseId is not that of the effect that the command continues"
   ForeignSubject -> "the subject is not that of the effect that the command continues"

@@ -72,6 +72,7 @@ data ActionCommand = ActionCommand with
     authority : Authority
     provenance : Optional Text
     observers : [Party]
+    requestedAt : Time
     executeBefore : Optional Time
     meta : Metadata
   deriving (Eq, Show, Serializable)
@@ -85,6 +86,7 @@ data ReversalCommand = ReversalCommand with
     authority : Authority
     provenance : Optional Text
     observers : [Party]
+    requestedAt : Time
     executeBefore : Optional Time
     meta : Metadata
   deriving (Eq, Show, Serializable)
@@ -108,7 +110,7 @@ data RegulatoryActionResult_Output
       receipt : RegulatoryReceipt
         -- ^ The receipt recorded for the command (section 8).
       effectCid : Optional (ContractId RegulatoryEffect)
-        -- ^ The effect the command created or recreated, if any.
+        -- ^ The effect the command created, if any.
   | RegulatoryActionResult_Pending with
       instructionCid : ContractId RegulatoryInstruction
         -- ^ The command awaits the registry (section 5).
@@ -187,13 +189,29 @@ data RegulatoryInstructionView = RegulatoryInstructionView with
       -- ^ The command that awaits the registry.
     actors : [Party]
       -- ^ The actors that submitted it.
-    requestedAt : Time
     meta : Metadata
   deriving (Eq, Show, Serializable)
+
+-- | Result of withdrawing an instruction. Empty, and kept for extensibility.
+data RegulatoryInstruction_WithdrawResult = RegulatoryInstruction_WithdrawResult {}
+  deriving (Serializable)
 
 -- | A command awaiting the registry (section 5).
 interface RegulatoryInstruction where
   viewtype RegulatoryInstructionView
+
+  regulatoryInstruction_withdrawImpl :
+    ContractId RegulatoryInstruction -> RegulatoryInstruction_Withdraw
+      -> Update RegulatoryInstruction_WithdrawResult
+
+  nonconsuming choice RegulatoryInstruction_Withdraw : RegulatoryInstruction_WithdrawResult
+    -- ^ Take the command back. Implementations MUST check the actors and
+    -- MUST archive the instruction.
+    with
+      actors : [Party]
+      extraArgs : ExtraArgs
+    controller actors
+    do regulatoryInstruction_withdrawImpl this self arg
 
   nonconsuming choice RegulatoryInstruction_PublicFetch : RegulatoryInstructionView
     -- ^ Read the instruction. Any party may call it on a disclosed contract.
@@ -228,7 +246,8 @@ data RegulatoryEffectView = RegulatoryEffectView with
     caseId : Text
     authority : Authority
     since : Time
-      -- ^ When the effect took force.
+      -- ^ When the effect took force: the `appliedAt` of the command that
+      -- created it.
     meta : Metadata
   deriving (Eq, Show, Serializable)
 
@@ -275,8 +294,8 @@ data RegulatoryReceipt = RegulatoryReceipt with
       -- ^ The `amount` the command stated.
     restrained : Optional Decimal
       -- ^ For a FREEZE with an amount, what the effect restrained when
-      -- the command was applied; for a command that continues a FREEZE
-      -- or a custody, what it moved. `None` otherwise.
+      -- the command was applied; for a RELEASE or a command that
+      -- continues a FREEZE or a custody, what it moved. `None` otherwise.
     source : Optional Account
       -- ^ The account debited or restrained.
     destination : Optional Account
@@ -288,7 +307,8 @@ data RegulatoryReceipt = RegulatoryReceipt with
       -- ^ The actors that applied the command.
     provenance : Optional Text
     appliedAt : Time
-      -- ^ Ledger time of the transaction that applied the command.
+      -- ^ The time stated for the transaction that applied the command,
+      -- at or before its ledger time (section 4).
     meta : Metadata
   deriving (Eq, Show, Serializable)
 

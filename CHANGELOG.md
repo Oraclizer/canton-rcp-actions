@@ -8,6 +8,53 @@ pre-release.
 
 ## [Unreleased]
 
+The packages follow a revision of the draft proposal, which is not public yet.
+[Requirements and tests](docs/conformance.md) states what it requires now. The
+packages have version 0.2.0 and new ids.
+
+### Added
+
+- `requestedAt` in both kinds of command, the time that the actors state. A
+  registry rejects a time that is in the future, older than the tolerance it
+  documents, or before the effects that the command names took force.
+- `RegulatoryInstruction_Withdraw`, by which each actor takes back a command
+  that awaits the registry, through the interface.
+- A frozen case can also end in a LIQUIDATE or a RECOVER, which move what the
+  freeze restrains.
+- A policy for overrides in the reference registry. It accepts one by the
+  authority that ordered the effect, by an authority above it, and where
+  `overrideGrants` names the two authorities.
+- A guide to [enforcement across networks](docs/other-networks.md).
+- A workflow that is started by hand and runs the whole suite on a Canton
+  sandbox.
+
+### Changed
+
+- `appliedAt` in a receipt and `since` in an effect give the time that was
+  stated for the command, or for the completion of a pending instruction. No
+  choice of the reference registry reads the ledger time, so an externally
+  signed command is not tied to the time of its preparation.
+- The receipt of a RELEASE states the quantity that it returned.
+- The metadata key of a command whose order forbids notice is
+  `cip-tbd/reg-withhold-notice`, which the draft now defines, in place of
+  `registry.example/withhold-notice`. Another value than `true` is rejected.
+- `PendingInstruction_Complete` takes the time of the completion.
+- Three rules that only the reference registry had are now requirements of the
+  draft: `provenance` is an algorithm prefix and a hex digest, a mint counts as
+  a delivery to the account, and no CONFISCATE, LIQUIDATE, or RECOVER credits a
+  custody account.
+- LIQUIDATE is described as a forced conversion, typically a sale, as in
+  ERC-8319, and no longer as a forced sale or delivery.
+- An empty `caseId` is rejected.
+- The token standard packages come from the commit of the Splice release 0.8.3.
+  The files are the same as before.
+
+### Removed
+
+- `requestedAt` from `RegulatoryInstructionView`, because the command states
+  it.
+- `PendingInstruction_Withdraw`, which the choice of the interface replaces.
+
 ## [0.1.0-draft.1] - 2026-12-23
 
 A pre-release of the interface package of the draft proposal, a reference

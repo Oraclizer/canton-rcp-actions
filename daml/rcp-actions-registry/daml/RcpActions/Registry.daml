@@ -20,7 +20,7 @@
 -- * 'EnforcementRules' has the factory for actions and reversals, with the
 --   registry's policy, and records receipts.
 -- * 'PendingInstruction' is a command that awaits the registry. Its actors
---   sign it as well, and can withdraw it.
+--   sign it as well, and each of them can withdraw it.
 -- * 'UnusedIds' makes the ledger reject an id that is used twice.
 --
 -- A command runs through "RcpActions.Registry.EnforcementRules", which checks
@@ -51,12 +51,11 @@ module RcpActions.Registry
   , ActorGrant(..)
   , AuthorityParty(..)
   , Supersession(..)
+  , OverrideGrant(..)
   , PendingInstruction(..)
   , PendingInstruction_Complete(..)
   , PendingInstruction_Reject(..)
   , PendingInstruction_RejectResult(..)
-  , PendingInstruction_Withdraw(..)
-  , PendingInstruction_WithdrawResult(..)
 
     -- * State
   , RegistryHolding(..)
@@ -65,9 +64,6 @@ module RcpActions.Registry
   , UnusedIds(..)
   , IdKind(..)
   , firstGaps
-
-    -- * Names
-  , withholdNoticeKey
 
     -- * Choice contexts
   , SuppliedContracts(..)
@@ -80,6 +76,5 @@ import RcpActions.Registry.Effect
 import RcpActions.Registry.EnforcementRules
 import RcpActions.Registry.Guard
 import RcpActions.Registry.Holding
-import RcpActions.Registry.Names
 import RcpActions.Registry.TokenRules
 import RcpActions.Registry.UnusedIds

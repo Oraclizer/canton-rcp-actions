@@ -13,6 +13,17 @@ data Violation
   = MalformedCommandId
   | MalformedCaseId
   | MalformedProvenance
+  | MalformedNotice
+    -- ^ The metadata key that forbids notice has another value than "true".
+  | FutureTime
+    -- ^ The time stated for a command, or for its completion, is in the future.
+  | OutdatedTime
+    -- ^ That time is older than the tolerance of the registry.
+  | PrematureTime
+    -- ^ That time is before the one at which an effect that the command names
+    -- took force.
+  | PrematureCompletion
+    -- ^ The time stated for a completion is before that of the command.
   | DeadlinePassed
   | ForeignInstrument
     -- ^ The registry does not administer the instrument.
@@ -43,6 +54,8 @@ data Violation
     -- ^ The party named as the authority's is not the authority's own.
   | UnentitledAuthority
     -- ^ The authority may not end what another authority has ordered.
+  | UnentitledOverride
+    -- ^ The authority may not override what another authority has ordered.
   | ReusedId
   | ForeignRecord
     -- ^ The record against which an id is checked is not the registry's for it.

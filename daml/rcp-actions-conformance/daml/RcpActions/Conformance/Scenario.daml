@@ -5,6 +5,7 @@
 module RcpActions.Conformance.Scenario where
 
 import DA.Foldable (forA_)
+import DA.Time (days)
 import Daml.Script
 
 import Splice.Api.Token.HoldingV2
@@ -20,6 +21,11 @@ import RcpActions.Conformance.RegistryUnderTest
 -- | A registry with one instrument and the parties around it.
 data Scenario = Scenario with
     registry : Registry
+    policy : Policy
+      -- ^ The policy of the registry for commands.
+    startedAt : Time
+      -- ^ The ledger time when the scenario was set up. The commands of the
+      -- tests state it as their time, unless a test is about that time.
     instrumentId : InstrumentId
     court : Party
       -- ^ An authority that acts on the ledger.
@@ -42,10 +48,12 @@ partiesOf : Scenario -> [Party]
 partiesOf s =
   [s.court, s.regulator, s.alice, s.bob, s.custodian, s.treasury, s.auditor, s.stranger]
 
--- | A registry that supports the given actions and accepts both authorities for
--- each of them. Alice, Bob, and the treasury have an account each.
+-- | A registry that supports the given actions, accepts both authorities for
+-- each of them, and lets each override what the other has ordered. Alice, Bob,
+-- and the treasury have an account each.
 setUp : [RegulatoryAction] -> Script Scenario
 setUp supportedActions = do
+  startedAt <- getTime
   admin <- allocateParty "registry"
   court <- allocateParty "court"
   regulator <- allocateParty "regulator"
@@ -55,31 +63,37 @@ setUp supportedActions = do
   treasury <- allocateParty "treasury"
   auditor <- allocateParty "auditor"
   stranger <- allocateParty "stranger"
-  registry <- setUpRegistry admin Policy with
-    instruments = ["BOND"]
-    supportedActions
-    accepted =
-      [ (court, supportedActions, ["court.example"])
-      , (regulator, supportedActions, ["regulator.example"]) ]
-    authorityParties = [("court.example", court), ("regulator.example", regulator)]
-    superior = [("supreme-court.example", "court.example")]
-  let instrumentId = InstrumentId with admin; id = "BOND"
+  let policy = Policy with
+        instruments = ["BOND"]
+        supportedActions
+        -- Longer than any test takes that is not about the tolerance.
+        tolerance = days 1
+        accepted =
+          [ (court, supportedActions, ["court.example"])
+          , (regulator, supportedActions, ["regulator.example"]) ]
+        authorityParties = [("court.example", court), ("regulator.example", regulator)]
+        superior = [("supreme-court.example", "court.example")]
+        mayOverride =
+          [("court.example", "regulator.example"), ("regulator.example", "court.example")]
+      instrumentId = InstrumentId with admin; id = "BOND"
+  registry <- setUpRegistry admin policy
   forA_ [alice, bob, treasury] $ \owner -> openAccount registry instrumentId (accountOf owner)
   pure Scenario with ..
 
--- | The policy of 'setUp' for the court, with further parties accepted for the
--- actions given to bring the court's orders.
+-- | The same scenario under another policy of the registry for commands.
+withPolicy : Scenario -> Policy -> Script Scenario
+withPolicy s policy = do
+  registry <- underPolicy s.registry policy
+  pure (s with registry; policy)
+
+-- | The same scenario under a policy that accepts the court but not the
+-- regulator, and further parties to bring the court's orders for the actions
+-- given.
 withAgents : Scenario -> [(Party, [RegulatoryAction])] -> Script Scenario
-withAgents s agents = do
-  registry <- underPolicy s.registry Policy with
-    instruments = [s.instrumentId.id]
-    supportedActions = allActions
-    accepted =
-      (s.court, allActions, ["court.example"]) ::
-      [(agent, actions, ["court.example"]) | (agent, actions) <- agents]
-    authorityParties = [("court.example", s.court)]
-    superior = []
-  pure (s with registry)
+withAgents s agents = withPolicy s $ s.policy with
+  accepted =
+    (s.court, allActions, ["court.example"]) ::
+    [(agent, actions, ["court.example"]) | (agent, actions) <- agents]
 
 allActions : [RegulatoryAction]
 allActions = [RA_Freeze, RA_Seize, RA_Confiscate, RA_Liquidate, RA_Restrict, RA_Recover]
@@ -123,6 +137,13 @@ regulatorOrder s = Authority with
   id = "regulator.example"
   reference = "designation-1"
 
+-- | An order of an authority above the court, which does not act on the ledger.
+supremeCourtOrder : Authority
+supremeCourtOrder = Authority with
+  party = None
+  id = "supreme-court.example"
+  reference = "appeal-1"
+
 
 -- Action commands
 ------------------
@@ -145,6 +166,7 @@ actionOn s action commandId account = ActionCommand with
   authority = courtOrder s
   provenance = None
   observers = []
+  requestedAt = s.startedAt
   executeBefore = None
   meta = emptyMetadata
 
@@ -165,6 +187,13 @@ disposalOf : Scenario -> RegulatoryAction -> Text -> Account -> Decimal -> Actio
 disposalOf s action commandId account amount = (actionOn s action commandId account) with
   amount = Some amount
   destination = Some (accountOf s.treasury)
+
+-- | A command for each action that moves holdings: a SEIZE and the three
+-- dispositions.
+movesOf : Scenario -> Text -> Account -> Decimal -> [ActionCommand]
+movesOf s commandId account amount =
+  seizeOf s commandId account amount ::
+  [disposalOf s action commandId account amount | action <- [RA_Confiscate, RA_Liquidate, RA_Recover]]
 
 -- | The same command for the instrument as a whole.
 instrumentWide : ActionCommand -> ActionCommand
@@ -203,6 +232,7 @@ reversalOf s reversal commandId (effectCid, _) = ReversalCommand with
   authority = courtOrder s
   provenance = None
   observers = []
+  requestedAt = s.startedAt
   executeBefore = None
   meta = emptyMetadata
 
@@ -222,3 +252,9 @@ instance IsCommand ActionCommand where
 instance IsCommand ReversalCommand where
   toCommand = RC_Reversal
   orderedBy authority command = command with authority
+
+-- | The time that a command states.
+timeOf : RegulatoryCommand -> Time
+timeOf command = case command of
+  RC_Action action -> action.requestedAt
+  RC_Reversal reversal -> reversal.requestedAt

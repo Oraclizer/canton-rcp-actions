@@ -212,9 +212,10 @@ test_onlyRestrainedHoldingsAreMarked = do
   marked <- mark s alice held
   refused NothingToMark marked
 
--- | Credits to a frozen account arrive as marked holdings, which the owner
--- cannot merge and which the command that ends the FREEZE has to name one by
--- one. The registry can merge those that carry the same marks.
+-- | Credits to a frozen account arrive as marked holdings, which the command
+-- that ends the FREEZE has to name one by one. The registry can merge those
+-- that carry the same marks. The owner can neither merge nor split them, by a
+-- transfer to its own account or by the registry's choice (section 7).
 test_holdingsWithTheSameMarksAreMerged : Script ()
 test_holdingsWithTheSameMarksAreMerged = do
   s <- setUp allActions
@@ -233,6 +234,12 @@ test_holdingsWithTheSameMarksAreMerged = do
   everything@[five, four, three, one, other] <- map fst <$> holdingsOf s alice
   refused everything
   refused [five]
+  rejectsTransfer s RestrainedHolding alice alice 12.0 [five, four, three]
+  rejectsTransfer s RestrainedHolding alice alice 1.0 [five]
+  access <- transferAccess s.registry =<< transferOf s alice alice 12.0 [five, four, three]
+  commands <- merging s.registry s.instrumentId alice [five, four, three]
+  mustFail AbsentController (actAs s.alice <> discloseMany access.disclosures) commands
+
   merge s alice [five, four, three]
   merge s alice [one, other]
   contentsOf s alice `yields` [(12.0, ["A"]), (2.0, ["A", "B"])]

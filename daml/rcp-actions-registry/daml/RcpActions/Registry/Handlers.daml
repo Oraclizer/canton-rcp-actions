@@ -34,6 +34,8 @@ data Execution = Execution with
     ended : Optional RegistryEffect
       -- ^ The effect that the command ends, which it names in `continues` or
       -- `effectCid`.
+    overridden : [InForce]
+      -- ^ The effects that the command names in `overrides`.
     inputHoldingCids : [ContractId Holding]
     guards : [Guarded]
       -- ^ The guards that the registry supplied.
@@ -47,9 +49,6 @@ data Outcome = Outcome with
     source : Optional Account
     destination : Optional Account
     restrained : Optional Decimal
-    overridden : [RegistryEffect]
-      -- ^ The effects of other cases that the command overrode, as they were
-      -- before it.
     effect : Optional NewEffect
 
 -- | The part of a new effect that depends on what the command did.
@@ -66,9 +65,9 @@ handle run command = case command of
     (RA_Freeze, Scope_Instrument) -> bar run Restriction with send = True; receive = True
     (RA_Restrict, _) | Some restriction <- action.restriction -> bar run restriction
     (RA_Seize, Scope_Account account) | Some custodian <- action.custodian ->
-      seize run account action.overrides custodian
+      seize run account custodian
     (_, Scope_Account account) | Some destination <- action.destination ->
-      dispose run account action.overrides destination
+      dispose run account destination
     _ -> abort "the command does not meet the rules for its fields"
   RC_Reversal _ -> case run.ended of
     Some effect
@@ -103,7 +102,6 @@ freeze run account = do
     source = Some account
     destination = None
     restrained
-    overridden = []
     effect = Some NewEffect with amount = run.step.amount; restrained; custody = None
 
 -- | UNFREEZE of an account: take the effect's mark off every holding that
@@ -171,9 +169,9 @@ requireNoInputs run =
 -- | SEIZE: move holdings into a new custody account. Its guard holds
 -- everything in it under the SEIZE. Another lock on what is taken is set aside
 -- until the RELEASE.
-seize : Execution -> Account -> [ContractId RegulatoryEffect] -> Party -> Update Outcome
-seize run account overrides custodian = do
-  debited <- debit run account overrides
+seize : Execution -> Account -> Party -> Update Outcome
+seize run account custodian = do
+  debited <- debit run account
   requireMoved debited
   let custody = Account with
         owner = account.owner
@@ -194,17 +192,16 @@ seize run account overrides custodian = do
     source = Some account
     destination = Some custody
     restrained = movedUnderEffect run debited
-    overridden = debited.overridden
     effect = Some NewEffect with amount; restrained = amount; custody = Some custody
 
 -- | CONFISCATE, LIQUIDATE, or RECOVER: move holdings from the account or, if
 -- the command continues a custody, from the custody account to the destination.
 -- They arrive without any other lock that they had, and unmarked unless a
 -- FREEZE restrains them on arrival (section 7).
-dispose : Execution -> Account -> [ContractId RegulatoryEffect] -> Account -> Update Outcome
-dispose run account overrides destination = do
+dispose : Execution -> Account -> Account -> Update Outcome
+dispose run account destination = do
   let source = fromOptional account (run.ended >>= \effect -> effect.statement.custody)
-  debited <- debit run source overrides
+  debited <- debit run source
   requireMoved debited
   created <- if destination == burnAccount
     then pure []
@@ -214,15 +211,14 @@ dispose run account overrides destination = do
     source = Some source
     destination = Some destination
     restrained = movedUnderEffect run debited
-    overridden = debited.overridden
     effect = None
 
 -- | RELEASE: return the custody holdings to the account they were taken from,
 -- with the other locks that they had there. A custody that commands of other
--- cases have emptied is only closed.
+-- cases have emptied is only closed, and the quantity returned is zero.
 release : Execution -> Account -> Account -> Update Outcome
 release run custody account = do
-  debited <- debit run custody []
+  debited <- debit run custody
   destination <- if null debited.taken
     then pure account
     else do
@@ -230,7 +226,11 @@ release run custody account = do
       created <- creditTo run destination (joinAlike (map withoutMarks debited.taken))
       reportDebit run custody debited destination created
       pure destination
-  pure (unchanged (Some custody)) with destination = Some destination
+  pure Outcome with
+    source = Some custody
+    destination = Some destination
+    restrained = movedUnderEffect run debited
+    effect = None
 
 -- | The account that receives what a RELEASE returns to an account: that
 -- account itself or, if it is a custody account whose SEIZE has ended, the
@@ -247,8 +247,6 @@ data Debit = Debit with
     taken : [Portion]
     change : [ContractId Holding]
       -- ^ The rest of the input holdings, returned to the account.
-    overridden : [RegistryEffect]
-      -- ^ The effects of other cases that restrained what was taken.
 
 -- | Take holdings out of an account for a command that moves them.
 --
@@ -258,14 +256,13 @@ data Debit = Debit with
 -- `overrides`, no fewer and no more. Each of them is recreated with what it
 -- restrains afterwards, after it has regained what it can from the rest of the
 -- input holdings (section 6).
-debit : Execution -> Account -> [ContractId RegulatoryEffect] -> Update Debit
-debit run account overrides = do
+debit : Execution -> Account -> Update Debit
+debit run account = do
   guarded@(_, guard) <- guardOf run.step.instrumentId (Some account) run.guards
   portions <- consumeHoldings run.step.instrumentId account guard.restraints run.inputHoldingCids
   (served, taken, left) <- selectParts run guard.restraints portions
 
-  overridden <- forA overrides (fetchEffect run.step.instrumentId.admin)
-  let overriddenIds = map (\(_, effect) -> effect.statement.commandId) overridden
+  let overriddenIds = map (\(_, effect) -> effect.statement.commandId) run.overridden
       restrainers = dedup (concatMap (.restrainers) taken)
       ofOtherCases = filter (\commandId -> Some commandId /= endedId run) restrainers
   assertMsg "the overrides are not exactly the effects of other cases that restrain what the command moves"
@@ -276,13 +273,12 @@ debit run account overrides = do
         restrain (withdraw (map (.portion) taken) open.restraints) (map (.portion) left)
       updated = open with restraints
   requireNothingElseDue run open.restraints restraints
-  forA_ overridden (restate updated)
+  forA_ run.overridden (restate updated)
   updateGuard guarded (settled overriddenIds updated)
   changeCids <- createHoldings run.step.instrumentId account change
   pure Debit with
     taken = map (.portion) taken
     change = changeCids
-    overridden = map snd overridden
 
 -- | Fail if a SEIZE or a disposition moves nothing, which happens if the effect
 -- that it continues restrains no holding (section 6).
@@ -368,8 +364,8 @@ reportDebit run source debited destination created =
     legMeta = emptyMetadata
 
 -- | What the receipt of a command that moves holdings gives as `restrained`:
--- the quantity moved if the command continues a FREEZE or a custody, which
--- states no amount (section 9).
+-- the quantity moved if the command states no amount, as a RELEASE or one that
+-- continues a FREEZE or a custody (section 9).
 movedUnderEffect : Execution -> Debit -> Optional Decimal
 movedUnderEffect run debited =
   if isNone run.step.amount then Some (total debited.taken) else None
@@ -392,7 +388,6 @@ unchanged source = Outcome with
   source
   destination = None
   restrained = None
-  overridden = []
   effect = None
 
 -- | Event log metadata of the holding changes that a command causes.

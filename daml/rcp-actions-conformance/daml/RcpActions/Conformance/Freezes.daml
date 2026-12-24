@@ -95,9 +95,8 @@ test_onlyTheRegistryVouchesForTheEndOfAFreezeWithoutAnAmount = do
   marked <- holdingsMarked s alice "A"
   let undo = reversalOf s RR_Unfreeze "undo-A" freeze
   forA_ [marked, []] $ rejects s UnverifiableInputs [s.court] undo
-  rejects s UnverifiableInputs [s.court] (continuing freeze (seizeOf s "B" alice 1.0)) marked
-  rejects s UnverifiableInputs [s.court]
-    (continuing freeze (disposalOf s RA_Confiscate "B" alice 1.0)) marked
+  forA_ (movesOf s "B" alice 1.0) $ \command ->
+    rejects s UnverifiableInputs [s.court] (continuing freeze command) marked
   byCourtWithRegistry s undo marked
   contentsOf s alice `yields` [(30.0, [])]
 
